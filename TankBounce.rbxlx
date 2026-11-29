@@ -1,0 +1,2725 @@
+<roblox version="4">
+  <Item class="Lighting" referent="0">
+    <Properties>
+      <string name="Name">Lighting</string>
+      <Color3 name="Ambient">
+        <R>0.35</R>
+        <G>0.35</G>
+        <B>0.4</B>
+      </Color3>
+      <float name="Brightness">2</float>
+      <float name="ClockTime">14</float>
+      <bool name="GlobalShadows">true</bool>
+      <Color3 name="OutdoorAmbient">
+        <R>0.5</R>
+        <G>0.5</G>
+        <B>0.55</B>
+      </Color3>
+    </Properties>
+  </Item>
+  <Item class="Players" referent="1">
+    <Properties>
+      <string name="Name">Players</string>
+      <bool name="CharacterAutoLoads">false</bool>
+    </Properties>
+  </Item>
+  <Item class="ReplicatedStorage" referent="2">
+    <Properties>
+      <string name="Name">ReplicatedStorage</string>
+    </Properties>
+    <Item class="Folder" referent="3">
+      <Properties>
+        <string name="Name">Shared</string>
+      </Properties>
+      <Item class="ModuleScript" referent="4">
+        <Properties>
+          <string name="Name">BulletSim</string>
+          <string name="Source"><![CDATA[-- Deterministic bouncing-bullet simulation, shared by server and clients.
+-- Bullets advance in fixed time ticks, so the server (which decides hits) and every
+-- client (which only draws) compute exactly the same path from the same spawn data.
+local Maze = require(script.Parent.Maze)
+
+local BulletSim = {}
+
+BulletSim.TICK = 1 / 240
+BulletSim.WALL_HALF = 0.5 -- half of Config.WallThickness
+
+export type Bullet = {
+	id: number, owner: number,
+	x: number, z: number, dx: number, dz: number,
+	speed: number, radius: number,
+	t: number, t0: number, life: number,
+	bounces: number, maxBounces: number?,
+	bounceMult: number?, maxSpeed: number?,
+	damage: number?, safe: boolean?, gunId: string?,
+}
+
+-- spawn data as sent over the network
+function BulletSim.fromData(d): Bullet
+	return {
+		id = d.id, owner = d.owner,
+		x = d.x, z = d.z, dx = d.dx, dz = d.dz,
+		speed = d.speed, radius = d.radius,
+		t = d.t0, t0 = d.t0, life = d.life,
+		bounces = 0, maxBounces = d.maxBounces,
+		bounceMult = d.bounceMult, maxSpeed = d.maxSpeed,
+		gunId = d.gunId,
+	}
+end
+
+function BulletSim.toData(b: Bullet)
+	return {
+		id = b.id, owner = b.owner,
+		x = b.x, z = b.z, dx = b.dx, dz = b.dz,
+		speed = b.speed, radius = b.radius,
+		t0 = b.t0, life = b.life,
+		maxBounces = b.maxBounces, bounceMult = b.bounceMult, maxSpeed = b.maxSpeed,
+		gunId = b.gunId,
+	}
+end
+
+local function closestPoint(px: number, pz: number, s): (number, number)
+	local dx, dz = s.x2 - s.x1, s.z2 - s.z1
+	local len2 = dx * dx + dz * dz
+	local t = ((px - s.x1) * dx + (pz - s.z1) * dz) / len2
+	if t < 0 then t = 0 elseif t > 1 then t = 1 end
+	return s.x1 + dx * t, s.z1 + dz * t
+end
+BulletSim.closestPoint = closestPoint
+
+-- Moves the bullet one tick. Returns "expired" if it ran out of bounces, else nil.
+-- Second return value is true if it bounced this tick.
+local function tick(maze, b: Bullet): (string?, boolean)
+	local step = b.speed * BulletSim.TICK
+	b.x += b.dx * step
+	b.z += b.dz * step
+	b.t += BulletSim.TICK
+
+	local best, bd, bx, bz = nil, math.huge, 0, 0
+	for _, s in Maze.query(maze, b.x, b.z) do
+		local cx, cz = closestPoint(b.x, b.z, s)
+		local ddx, ddz = b.x - cx, b.z - cz
+		local d2 = ddx * ddx + ddz * ddz
+		if d2 < bd then
+			best, bd, bx, bz = s, d2, cx, cz
+		end
+	end
+
+	local minD = b.radius + BulletSim.WALL_HALF
+	if best and bd < minD * minD then
+		local d = math.sqrt(bd)
+		local nx, nz
+		if d > 1e-6 then
+			nx, nz = (b.x - bx) / d, (b.z - bz) / d
+		else
+			local sx, sz = best.x2 - best.x1, best.z2 - best.z1
+			local l = math.sqrt(sx * sx + sz * sz)
+			nx, nz = -sz / l, sx / l
+			if nx * b.dx + nz * b.dz > 0 then nx, nz = -nx, -nz end
+		end
+		b.x, b.z = bx + nx * minD, bz + nz * minD
+		local dot = b.dx * nx + b.dz * nz
+		if dot < 0 then
+			b.dx -= 2 * dot * nx
+			b.dz -= 2 * dot * nz
+			b.bounces += 1
+			if b.maxBounces and b.bounces > b.maxBounces then
+				return "expired", true
+			end
+			if b.bounceMult then
+				b.speed = math.min(b.speed * b.bounceMult, b.maxSpeed or math.huge)
+			end
+			return nil, true
+		end
+	end
+	return nil, false
+end
+
+-- Advance the bullet up to `now` (server time).
+-- onTick(b) is called after every tick; return true from it to stop (e.g. it hit a tank).
+-- Returns: "expired" | "stopped" | nil (still flying), and the number of bounces this call.
+function BulletSim.advance(maze, b: Bullet, now: number, onTick: ((Bullet) -> boolean)?): (string?, number)
+	local bounced = 0
+	local endTime = b.t0 + b.life
+	local target = math.min(now, endTime)
+	while b.t + BulletSim.TICK <= target do
+		local res, didBounce = tick(maze, b)
+		if didBounce then bounced += 1 end
+		if res then return res, bounced end
+		if onTick and onTick(b) then return "stopped", bounced end
+	end
+	if now >= endTime then return "expired", bounced end
+	return nil, bounced
+end
+
+return BulletSim
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="5">
+        <Properties>
+          <string name="Name">Config</string>
+          <string name="Source"><![CDATA[--!strict
+-- ============================================================
+--  TANK BOUNCE - main settings
+--  Edit the numbers here to tune the game.
+-- ============================================================
+local Config = {}
+
+-- Round flow
+Config.MinPlayers = 2            -- players needed to start a round (Studio playtests allow 1 for solo practice)
+Config.IntermissionTime = 8      -- seconds between rounds
+Config.RoundTime = 150           -- max round length (seconds) before it's called a draw
+Config.RoundEndGrace = 2         -- after only one tank is left, wait this long (late bullets can still cause a draw!)
+Config.PostRoundTime = 4
+
+-- Arena (procedural maze)
+Config.CellSize = 12             -- studs per maze cell
+Config.WallThickness = 1
+Config.WallHeight = 4
+Config.ExtraWallRemovalMin = 0.08 -- fraction of extra walls knocked out to create loops
+Config.ExtraWallRemovalMax = 0.20
+Config.BulletHeight = 1.6        -- height bullets fly at
+
+-- Rewards (coins)
+Config.Rewards = {
+	Kill = 15,
+	Win = 30,
+	Participation = 5,
+}
+Config.VipCoinMultiplier = 2
+Config.StartingCoins = 50
+
+-- ============================================================
+--  ROBUX PURCHASES
+--  1. Publish the game (File > Publish to Roblox)
+--  2. On create.roblox.com > your game > Monetization:
+--       - Passes:              create "VIP" and paste its ID below
+--       - Developer Products:  create one per coin pack, paste IDs below
+--  Anything left at 0 is simply hidden in the shop.
+-- ============================================================
+Config.VipGamepassId = 0
+Config.CoinPacks = {
+	{ ProductId = 0, Coins = 500, Name = "Pouch of Coins" },
+	{ ProductId = 0, Coins = 1500, Name = "Bag of Coins" },
+	{ ProductId = 0, Coins = 5000, Name = "Chest of Coins" },
+}
+
+Config.DataStoreName = "TankBounce_v1"
+
+return Config
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="6">
+        <Properties>
+          <string name="Name">Items</string>
+          <string name="Source"><![CDATA[-- ============================================================
+--  All purchasable items: tanks, guns, colors, materials.
+--  Add new ones by copying an entry. Price is in coins.
+-- ============================================================
+local Items = {}
+
+Items.Categories = { "Tanks", "Guns", "Colors", "Materials" }
+
+-- TANKS ------------------------------------------------------
+--  MaxHP, Speed (studs/s), Turn (radians/s), Hull size (width, height, length)
+--  DamageMult / BulletSpeedMult scale whatever gun you use.
+--  Trait: nil | "Regen" | "Lifesteal" | "Cloak"
+Items.Tanks = {
+	{
+		Id = "rookie", Name = "Rookie", Price = 0,
+		Desc = "Balanced all-rounder. A Classic shot one-taps it.",
+		MaxHP = 100, Speed = 14, Turn = 3.2, Hull = Vector3.new(3.2, 1.2, 4.2),
+		DamageMult = 1,
+	},
+	{
+		Id = "speedster", Name = "Speedster", Price = 350,
+		Desc = "Very fast and nimble, but fragile.",
+		MaxHP = 70, Speed = 21, Turn = 4.6, Hull = Vector3.new(2.8, 1.0, 3.8),
+		DamageMult = 0.9,
+	},
+	{
+		Id = "glass", Name = "Glass Cannon", Price = 450,
+		Desc = "x2.5 damage and faster bullets... but only 40 HP. Don't get hit.",
+		MaxHP = 40, Speed = 15, Turn = 3.4, Hull = Vector3.new(3.0, 1.1, 4.0),
+		DamageMult = 2.5, BulletSpeedMult = 1.25,
+	},
+	{
+		Id = "juggernaut", Name = "Juggernaut", Price = 600,
+		Desc = "Huge armored brick. Survives 2 Classic hits, but slow and a big target.",
+		MaxHP = 260, Speed = 10, Turn = 2.2, Hull = Vector3.new(4.0, 1.6, 5.0),
+		DamageMult = 0.9,
+	},
+	{
+		Id = "regen", Name = "Regenerator", Price = 700,
+		Desc = "TRAIT: heals 8 HP/s after 3s without taking damage.",
+		MaxHP = 110, Speed = 13, Turn = 3.0, Hull = Vector3.new(3.4, 1.3, 4.3),
+		DamageMult = 1, Trait = "Regen", RegenPerSec = 8, RegenDelay = 3,
+	},
+	{
+		Id = "vampire", Name = "Vampire", Price = 850,
+		Desc = "TRAIT: heals 50% of the damage it deals to enemies.",
+		MaxHP = 90, Speed = 14, Turn = 3.3, Hull = Vector3.new(3.1, 1.2, 4.3),
+		DamageMult = 1, Trait = "Lifesteal", Lifesteal = 0.5,
+	},
+	{
+		Id = "phantom", Name = "Phantom", Price = 1200,
+		Desc = "TRAIT: turns invisible to enemies 2s after firing or getting hit.",
+		MaxHP = 80, Speed = 15, Turn = 3.4, Hull = Vector3.new(3.0, 1.0, 4.4),
+		DamageMult = 1, Trait = "Cloak", CloakDelay = 2,
+	},
+}
+
+-- GUNS -------------------------------------------------------
+--  Damage, Speed (studs/s), Life (s), MaxBullets on screen, Cooldown (s)
+--  Pellets + Spread (radians, fan) | Parallel (side offset for multi-barrel)
+--  Jitter (random aim wobble) | MaxBounces (nil = infinite)
+--  BounceSpeedMult/MaxSpeed (speeds up every bounce) | Radius (bullet size)
+Items.Guns = {
+	{
+		Id = "classic", Name = "Classic", Price = 0,
+		Desc = "The original. Bullets bounce until they fizzle out.",
+		Damage = 100, Speed = 40, Life = 9, MaxBullets = 5, Cooldown = 0.25, Radius = 0.4,
+		Barrel = { Length = 2.6, Width = 0.5, Count = 1 },
+	},
+	{
+		Id = "twin", Name = "Twin", Price = 300,
+		Desc = "Two barrels, two bullets side by side.",
+		Damage = 55, Speed = 42, Life = 7, MaxBullets = 10, Cooldown = 0.3, Radius = 0.35,
+		Pellets = 2, Parallel = 0.7,
+		Barrel = { Length = 2.4, Width = 0.4, Count = 2 },
+	},
+	{
+		Id = "shotgun", Name = "Shotgun", Price = 450,
+		Desc = "Fan of 5 short-range pellets. Brutal up close.",
+		Damage = 30, Speed = 46, Life = 1.4, MaxBullets = 15, Cooldown = 0.9, Radius = 0.3,
+		Pellets = 5, Spread = 0.45,
+		Barrel = { Length = 2.0, Width = 0.8, Count = 1 },
+	},
+	{
+		Id = "ricochet", Name = "Ricochet", Price = 500,
+		Desc = "Slow at first, but gets 15% faster with every bounce.",
+		Damage = 60, Speed = 26, Life = 14, MaxBullets = 4, Cooldown = 0.4, Radius = 0.45,
+		BounceSpeedMult = 1.15, MaxSpeed = 90,
+		Barrel = { Length = 2.2, Width = 0.6, Count = 1 },
+	},
+	{
+		Id = "sniper", Name = "Sniper", Price = 650,
+		Desc = "Lightning fast, heavy damage, but only bounces once.",
+		Damage = 160, Speed = 120, Life = 3, MaxBullets = 2, Cooldown = 1.3, Radius = 0.3,
+		MaxBounces = 1,
+		Barrel = { Length = 3.8, Width = 0.35, Count = 1 },
+	},
+	{
+		Id = "minigun", Name = "Minigun", Price = 800,
+		Desc = "Hold fire to spray a wobbly stream of small bullets.",
+		Damage = 18, Speed = 50, Life = 2.5, MaxBullets = 25, Cooldown = 0.07, Radius = 0.25,
+		Jitter = 0.1,
+		Barrel = { Length = 2.8, Width = 0.7, Count = 1 },
+	},
+	{
+		Id = "cannon", Name = "Heavy Cannon", Price = 1000,
+		Desc = "Huge slow cannonballs. 3 bounces, massive damage.",
+		Damage = 140, Speed = 24, Life = 8, MaxBullets = 2, Cooldown = 1.5, Radius = 0.9,
+		MaxBounces = 3,
+		Barrel = { Length = 2.4, Width = 1.1, Count = 1 },
+	},
+}
+
+-- COLORS (skins) ---------------------------------------------
+Items.Colors = {
+	{ Id = "red",     Name = "Crimson",   Price = 0,    Color = Color3.fromRGB(230, 64, 64) },
+	{ Id = "blue",    Name = "Azure",     Price = 0,    Color = Color3.fromRGB(77, 128, 255) },
+	{ Id = "green",   Name = "Forest",    Price = 0,    Color = Color3.fromRGB(77, 204, 89) },
+	{ Id = "yellow",  Name = "Canary",    Price = 0,    Color = Color3.fromRGB(242, 217, 64) },
+	{ Id = "orange",  Name = "Tangerine", Price = 60,   Color = Color3.fromRGB(255, 140, 38) },
+	{ Id = "purple",  Name = "Violet",    Price = 60,   Color = Color3.fromRGB(166, 89, 242) },
+	{ Id = "cyan",    Name = "Cyan",      Price = 80,   Color = Color3.fromRGB(64, 230, 230) },
+	{ Id = "pink",    Name = "Bubblegum", Price = 80,   Color = Color3.fromRGB(255, 128, 204) },
+	{ Id = "white",   Name = "Ghost",     Price = 120,  Color = Color3.fromRGB(245, 245, 245) },
+	{ Id = "black",   Name = "Shadow",    Price = 120,  Color = Color3.fromRGB(40, 40, 46) },
+	{ Id = "mint",    Name = "Mint",      Price = 150,  Color = Color3.fromRGB(150, 255, 200) },
+	{ Id = "camo",    Name = "Olive Drab", Price = 150, Color = Color3.fromRGB(96, 110, 60) },
+	{ Id = "gold",    Name = "Gold",      Price = 400,  Color = Color3.fromRGB(255, 199, 51) },
+	{ Id = "rainbow", Name = "Rainbow",   Price = 1500, Color = Color3.fromRGB(255, 255, 255), Rainbow = true },
+}
+
+-- MATERIALS --------------------------------------------------
+Items.Materials = {
+	{ Id = "plastic",  Name = "Plastic",       Price = 0,    Material = Enum.Material.SmoothPlastic },
+	{ Id = "metal",    Name = "Metal",         Price = 100,  Material = Enum.Material.Metal },
+	{ Id = "wood",     Name = "Wood",          Price = 100,  Material = Enum.Material.WoodPlanks },
+	{ Id = "plate",    Name = "Diamond Plate", Price = 200,  Material = Enum.Material.DiamondPlate },
+	{ Id = "rust",     Name = "Rusted",        Price = 200,  Material = Enum.Material.CorrodedMetal },
+	{ Id = "marble",   Name = "Marble",        Price = 300,  Material = Enum.Material.Marble },
+	{ Id = "ice",      Name = "Ice",           Price = 350,  Material = Enum.Material.Ice },
+	{ Id = "foil",     Name = "Foil",          Price = 450,  Material = Enum.Material.Foil },
+	{ Id = "glass",    Name = "Glass",         Price = 500,  Material = Enum.Material.Glass, Transparency = 0.35 },
+	{ Id = "neon",     Name = "Neon",          Price = 800,  Material = Enum.Material.Neon },
+	{ Id = "force",    Name = "Force Field",   Price = 1200, Material = Enum.Material.ForceField },
+}
+
+-- Defaults every new player owns
+Items.Defaults = {
+	Tanks = "rookie",
+	Guns = "classic",
+	Colors = "red",
+	Materials = "plastic",
+}
+
+-- lookup tables
+local byId = {}
+for _, cat in Items.Categories do
+	byId[cat] = {}
+	for i, item in Items[cat] do
+		item.Index = i
+		byId[cat][item.Id] = item
+	end
+end
+
+function Items.Get(category: string, id: string?)
+	local list = byId[category]
+	if not list then return nil end
+	return list[id or ""]
+end
+
+-- Gets the item, falling back to the default if the id is missing/invalid
+function Items.GetOr(category: string, id: string?)
+	return Items.Get(category, id) or Items.Get(category, Items.Defaults[category])
+end
+
+function Items.HitRadius(tank)
+	return (tank.Hull.X + tank.Hull.Z) / 4
+end
+
+function Items.RainbowColor(phase: number?): Color3
+	return Color3.fromHSV((os.clock() * 0.25 + (phase or 0)) % 1, 0.75, 1)
+end
+
+return Items
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="7">
+        <Properties>
+          <string name="Name">Maze</string>
+          <string name="Source"><![CDATA[-- Deterministic procedural maze made of line segments on the XZ plane.
+-- Server and clients call generate() with the same seed and get identical walls,
+-- so only the seed has to be sent over the network.
+--
+-- Algorithm: recursive backtracker (every cell reachable), then extra walls are
+-- knocked out to create loops, then edges are merged into long segments.
+local Maze = {}
+
+export type Segment = { x1: number, z1: number, x2: number, z2: number }
+
+function Maze.generate(seed: number, cols: number, rows: number, cell: number, extra: number, margin: number?)
+	local rnd = Random.new(seed)
+	local ox, oz = -cols * cell / 2, -rows * cell / 2
+
+	-- h[r][c]: wall on the -Z ("top") edge of cell (r,c); r = rows+1 is the bottom border
+	-- v[r][c]: wall on the -X ("left") edge of cell (r,c); c = cols+1 is the right border
+	local h, v, visited = {}, {}, {}
+	for r = 1, rows + 1 do
+		h[r] = {}
+		for c = 1, cols do h[r][c] = true end
+	end
+	for r = 1, rows do
+		v[r] = {}
+		visited[r] = {}
+		for c = 1, cols + 1 do v[r][c] = true end
+	end
+
+	local sr, sc = rnd:NextInteger(1, rows), rnd:NextInteger(1, cols)
+	visited[sr][sc] = true
+	local stack = { { sr, sc } }
+	while #stack > 0 do
+		local cur = stack[#stack]
+		local r, c = cur[1], cur[2]
+		local n = {}
+		if r > 1 and not visited[r - 1][c] then table.insert(n, { r - 1, c, 1 }) end
+		if r < rows and not visited[r + 1][c] then table.insert(n, { r + 1, c, 2 }) end
+		if c > 1 and not visited[r][c - 1] then table.insert(n, { r, c - 1, 3 }) end
+		if c < cols and not visited[r][c + 1] then table.insert(n, { r, c + 1, 4 }) end
+		if #n == 0 then
+			table.remove(stack)
+		else
+			local pick = n[rnd:NextInteger(1, #n)]
+			local dir = pick[3]
+			if dir == 1 then h[r][c] = false
+			elseif dir == 2 then h[r + 1][c] = false
+			elseif dir == 3 then v[r][c] = false
+			else v[r][c + 1] = false end
+			visited[pick[1]][pick[2]] = true
+			table.insert(stack, { pick[1], pick[2] })
+		end
+	end
+
+	-- knock out extra interior walls for loops
+	for r = 2, rows do
+		for c = 1, cols do
+			if h[r][c] and rnd:NextNumber() < extra then h[r][c] = false end
+		end
+	end
+	for r = 1, rows do
+		for c = 2, cols do
+			if v[r][c] and rnd:NextNumber() < extra then v[r][c] = false end
+		end
+	end
+
+	-- merge runs of edges into segments
+	local segs: { Segment } = {}
+	for r = 1, rows + 1 do
+		local c = 1
+		while c <= cols do
+			if h[r][c] then
+				local s = c
+				while c <= cols and h[r][c] do c += 1 end
+				local z = oz + (r - 1) * cell
+				table.insert(segs, { x1 = ox + (s - 1) * cell, z1 = z, x2 = ox + (c - 1) * cell, z2 = z })
+			else
+				c += 1
+			end
+		end
+	end
+	for c = 1, cols + 1 do
+		local r = 1
+		while r <= rows do
+			if v[r][c] then
+				local s = r
+				while r <= rows and v[r][c] do r += 1 end
+				local x = ox + (c - 1) * cell
+				table.insert(segs, { x1 = x, z1 = oz + (s - 1) * cell, x2 = x, z2 = oz + (r - 1) * cell })
+			else
+				r += 1
+			end
+		end
+	end
+
+	-- spatial buckets: each cell lists the segments within `margin` of it,
+	-- so bullet collision only checks a handful of walls
+	local m = margin or 2
+	local buckets = {}
+	for r = 1, rows do
+		buckets[r] = {}
+		for c = 1, cols do buckets[r][c] = {} end
+	end
+	for _, s in segs do
+		local c0 = math.clamp(math.floor((math.min(s.x1, s.x2) - m - ox) / cell) + 1, 1, cols)
+		local c1 = math.clamp(math.floor((math.max(s.x1, s.x2) + m - ox) / cell) + 1, 1, cols)
+		local r0 = math.clamp(math.floor((math.min(s.z1, s.z2) - m - oz) / cell) + 1, 1, rows)
+		local r1 = math.clamp(math.floor((math.max(s.z1, s.z2) + m - oz) / cell) + 1, 1, rows)
+		for r = r0, r1 do
+			for c = c0, c1 do table.insert(buckets[r][c], s) end
+		end
+	end
+
+	return {
+		segs = segs, h = h, v = v, buckets = buckets,
+		cols = cols, rows = rows, cell = cell, ox = ox, oz = oz,
+	}
+end
+
+function Maze.query(m, x: number, z: number): { Segment }
+	local c = math.clamp(math.floor((x - m.ox) / m.cell) + 1, 1, m.cols)
+	local r = math.clamp(math.floor((z - m.oz) / m.cell) + 1, 1, m.rows)
+	return m.buckets[r][c]
+end
+
+function Maze.cellCenter(m, r: number, c: number): (number, number)
+	return m.ox + (c - 0.5) * m.cell, m.oz + (r - 0.5) * m.cell
+end
+
+-- Unit directions (dx, dz) you can face from a cell without staring into a wall
+function Maze.openDirections(m, r: number, c: number)
+	local d = {}
+	if not m.h[r][c] then table.insert(d, { 0, -1 }) end
+	if not m.h[r + 1][c] then table.insert(d, { 0, 1 }) end
+	if not m.v[r][c] then table.insert(d, { -1, 0 }) end
+	if not m.v[r][c + 1] then table.insert(d, { 1, 0 }) end
+	return d
+end
+
+return Maze
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="8">
+        <Properties>
+          <string name="Name">TankBuilder</string>
+          <string name="Source"><![CDATA[-- Builds tank models out of parts. Used for player characters (server)
+-- and for the shop preview (client).
+local Items = require(script.Parent.Items)
+
+local TankBuilder = {}
+
+TankBuilder.HIP_HEIGHT = 0.5
+
+local function part(name: string, size: Vector3, shape: Enum.PartType?): Part
+	local p = Instance.new("Part")
+	p.Name = name
+	p.Size = size
+	p.Shape = shape or Enum.PartType.Block
+	p.TopSurface = Enum.SurfaceType.Smooth
+	p.BottomSurface = Enum.SurfaceType.Smooth
+	p.CanCollide = false
+	p.CanQuery = false
+	p.CanTouch = false
+	p.Massless = true
+	return p
+end
+
+-- Tint levels: 1 = main color, 0.8 = barrel, 0.45 = treads
+local function setTint(p: BasePart, level: number)
+	p:SetAttribute("Tint", level)
+end
+
+-- Builds a tank. If asCharacter is true the root part gets a Humanoid so it can be a player character.
+function TankBuilder.build(tankId: string, gunId: string, colorId: string, materialId: string, asCharacter: boolean?): Model
+	local tank = Items.GetOr("Tanks", tankId)
+	local gun = Items.GetOr("Guns", gunId)
+	local hull = tank.Hull
+
+	local model = Instance.new("Model")
+	model.Name = "Tank"
+
+	-- the hull is the root part (and the only part that collides)
+	local root = part("HumanoidRootPart", hull)
+	root.CanCollide = true
+	root.CanQuery = true
+	root.Massless = false
+	setTint(root, 1)
+	root.Parent = model
+	model.PrimaryPart = root
+
+	local function attach(p: BasePart, offset: CFrame)
+		p.CFrame = root.CFrame * offset
+		local w = Instance.new("WeldConstraint")
+		w.Part0 = root
+		w.Part1 = p
+		w.Parent = p
+		p.Parent = model
+	end
+
+	-- treads (stick down to the ground)
+	local treadH = hull.Y * 0.8 + TankBuilder.HIP_HEIGHT
+	for _, side in { -1, 1 } do
+		local t = part("Tread", Vector3.new(0.7, treadH, hull.Z * 1.06))
+		setTint(t, 0.45)
+		attach(t, CFrame.new(side * (hull.X / 2 - 0.15), -hull.Y / 2 - TankBuilder.HIP_HEIGHT + treadH / 2, 0))
+	end
+
+	-- turret dome (cylinder axis is X, rotate to vertical)
+	local turretD = math.min(hull.X, hull.Z) * 0.62
+	local turret = part("Turret", Vector3.new(0.7, turretD, turretD), Enum.PartType.Cylinder)
+	setTint(turret, 1.15)
+	attach(turret, CFrame.new(0, hull.Y / 2 + 0.3, 0.2) * CFrame.Angles(0, 0, math.pi / 2))
+
+	-- barrel(s) point forward (-Z)
+	local b = gun.Barrel
+	for i = 1, b.Count do
+		local offsetX = 0
+		if b.Count > 1 then
+			offsetX = (i - (b.Count + 1) / 2) * (gun.Parallel or 0.6)
+		end
+		local barrel = part("Barrel", Vector3.new(b.Width, b.Width, b.Length))
+		setTint(barrel, 0.8)
+		attach(barrel, CFrame.new(offsetX, hull.Y / 2 + 0.3, 0.2 - turretD / 2 - b.Length / 2 + 0.3))
+	end
+
+	if asCharacter then
+		local hum = Instance.new("Humanoid")
+		hum.HipHeight = TankBuilder.HIP_HEIGHT
+		hum.WalkSpeed = tank.Speed
+		hum.UseJumpPower = true
+		hum.JumpPower = 0
+		hum.AutoRotate = false
+		hum.RequiresNeck = false
+		hum.BreakJointsOnDeath = false
+		hum.MaxHealth = math.huge
+		hum.Health = math.huge
+		hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+		hum.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+		hum.Parent = model
+	end
+
+	model:SetAttribute("TankId", tank.Id)
+	model:SetAttribute("GunId", gun.Id)
+	TankBuilder.paint(model, colorId, materialId)
+	return model
+end
+
+-- Re-applies color + material to every tinted part. `overrideColor` is used for rainbow animation.
+function TankBuilder.paint(model: Model, colorId: string, materialId: string, overrideColor: Color3?)
+	local colorItem = Items.GetOr("Colors", colorId)
+	local matItem = Items.GetOr("Materials", materialId)
+	local base = overrideColor or colorItem.Color
+	if colorItem.Rainbow and not overrideColor then
+		base = Items.RainbowColor()
+	end
+	local h, s, v = base:ToHSV()
+	for _, p in model:GetDescendants() do
+		if p:IsA("BasePart") then
+			local level = p:GetAttribute("Tint")
+			if level then
+				p.Color = Color3.fromHSV(h, s, math.clamp(v * level, 0, 1))
+				p.Material = matItem.Material
+				p.Transparency = matItem.Transparency or 0
+			end
+		end
+	end
+	model:SetAttribute("ColorId", colorItem.Id)
+	model:SetAttribute("MaterialId", matItem.Id)
+end
+
+-- Turns a destroyed tank into a burnt-out wreck
+function TankBuilder.wreck(model: Model)
+	for _, d in model:GetDescendants() do
+		if d:IsA("BasePart") then
+			d.Anchored = true
+			d.CanCollide = false
+			d.Color = Color3.fromRGB(45, 42, 40)
+			d.Material = Enum.Material.CorrodedMetal
+			d.Transparency = 0
+			d:SetAttribute("Tint", nil)
+		elseif d:IsA("Humanoid") or d:IsA("BillboardGui") then
+			d:Destroy()
+		end
+	end
+	model.Name = "Wreck"
+	model:SetAttribute("ColorId", nil)
+end
+
+return TankBuilder
+]]></string>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="ServerScriptService" referent="9">
+    <Properties>
+      <string name="Name">ServerScriptService</string>
+    </Properties>
+    <Item class="Script" referent="10">
+      <Properties>
+        <string name="Name">Server</string>
+        <token name="RunContext">0</token>
+        <string name="Source"><![CDATA[-- TANK BOUNCE - server entry point & round loop
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Config = require(Shared.Config)
+local DataService = require(script.DataService)
+local Combat = require(script.Combat)
+local Arena = require(script.Arena)
+
+Players.CharacterAutoLoads = false
+
+-- Remotes -----------------------------------------------------
+local remotes = Instance.new("Folder")
+remotes.Name = "Remotes"
+for _, name in { "Fire", "BulletSpawned", "BulletRemoved", "Effect", "Notify", "KillFeed", "ProfileUpdated" } do
+	local r = Instance.new("RemoteEvent")
+	r.Name = name
+	r.Parent = remotes
+end
+for _, name in { "GetProfile", "Shop" } do
+	local r = Instance.new("RemoteFunction")
+	r.Name = name
+	r.Parent = remotes
+end
+remotes.Parent = ReplicatedStorage
+
+DataService.Init(remotes)
+Combat.Init(remotes)
+
+-- Round loop --------------------------------------------------
+local function setStatus(phase: string, text: string, endsAt: number?)
+	ReplicatedStorage:SetAttribute("Phase", phase)
+	ReplicatedStorage:SetAttribute("Status", text)
+	ReplicatedStorage:SetAttribute("EndsAt", endsAt or 0)
+end
+
+local function readyPlayers(): { Player }
+	local list = {}
+	for _, p in Players:GetPlayers() do
+		if DataService.Get(p) then table.insert(list, p) end
+	end
+	return list
+end
+
+local minPlayers = RunService:IsStudio() and 1 or Config.MinPlayers
+
+-- start with an empty arena so the lobby has something to look at
+Combat.SetArena(Arena.Build(2))
+
+while true do
+	-- wait for enough players
+	while #readyPlayers() < minPlayers do
+		setStatus("Waiting", ("Waiting for players (%d/%d)"):format(#readyPlayers(), minPlayers))
+		task.wait(1)
+	end
+
+	-- intermission
+	local cancelled = false
+	local endsAt = workspace:GetServerTimeNow() + Config.IntermissionTime
+	while workspace:GetServerTimeNow() < endsAt do
+		if #readyPlayers() < minPlayers then
+			cancelled = true
+			break
+		end
+		setStatus("Intermission", "Next round starting", endsAt)
+		task.wait(0.25)
+	end
+
+	if not cancelled then
+		-- build arena + spawn everyone
+		local players = readyPlayers()
+		local maze, folder = Arena.Build(#players)
+		Combat.SetArena(maze, folder)
+		local spawns = Arena.SpawnPoints(maze, #players)
+		for i, p in players do
+			Combat.SpawnTank(p, spawns[i])
+		end
+		local participants = #players
+		Combat.SetActive(true)
+
+		local roundEnds = workspace:GetServerTimeNow() + Config.RoundTime
+		setStatus("Round", "FIGHT!", roundEnds)
+		local graceUntil = nil
+		while true do
+			task.wait(0.1)
+			local alive = #Combat.Alive()
+			local tnow = workspace:GetServerTimeNow()
+			local over = (participants >= 2 and alive <= 1) or alive == 0
+			if over and not graceUntil then
+				graceUntil = tnow + Config.RoundEndGrace
+			end
+			if (graceUntil and tnow >= graceUntil) or tnow >= roundEnds then
+				break
+			end
+			if not graceUntil then
+				setStatus("Round", ("%d tanks left"):format(alive), roundEnds)
+			end
+		end
+		Combat.SetActive(false)
+
+		-- results
+		local alive = Combat.Alive()
+		local winnerText = "Draw!"
+		for _, p in Combat.Participants() do
+			DataService.AddCoins(p, Config.Rewards.Participation)
+			DataService.AddStat(p, "Rounds", 1)
+		end
+		if #alive == 1 and participants >= 2 then
+			local w = alive[1].player
+			DataService.AddStat(w, "Wins", 1)
+			local got = DataService.AddCoins(w, Config.Rewards.Win)
+			remotes.Notify:FireClient(w, ("You won the round!  +%d coins"):format(got))
+			winnerText = w.DisplayName .. " wins the round!"
+		elseif participants < 2 then
+			winnerText = "Practice round over"
+		end
+		setStatus("PostRound", winnerText, workspace:GetServerTimeNow() + Config.PostRoundTime)
+		task.wait(Config.PostRoundTime)
+		Combat.Clear()
+		for _, p in Players:GetPlayers() do
+			task.spawn(DataService.Save, p)
+		end
+	end
+end
+]]></string>
+      </Properties>
+      <Item class="ModuleScript" referent="11">
+        <Properties>
+          <string name="Name">Arena</string>
+          <string name="Source"><![CDATA[-- Builds the physical maze (floor + walls) from a seed and publishes the seed so
+-- clients can regenerate the same wall segments for bullet prediction.
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Config = require(Shared.Config)
+local Maze = require(Shared.Maze)
+
+local Arena = {}
+
+local FLOOR_A = Color3.fromRGB(222, 216, 200)
+local FLOOR_B = Color3.fromRGB(211, 205, 189)
+local WALL_COLOR = Color3.fromRGB(46, 48, 59)
+
+local version = 0
+local folder: Folder? = nil
+
+local function anchoredPart(props): Part
+	local p = Instance.new("Part")
+	p.Anchored = true
+	p.TopSurface = Enum.SurfaceType.Smooth
+	p.BottomSurface = Enum.SurfaceType.Smooth
+	p.Material = Enum.Material.SmoothPlastic
+	for k, v in props do
+		(p :: any)[k] = v
+	end
+	return p
+end
+
+-- a big dark ground plane under everything, built once
+local function ensureGround()
+	if workspace:FindFirstChild("Ground") then return end
+	anchoredPart({
+		Name = "Ground",
+		Size = Vector3.new(2048, 2, 2048),
+		CFrame = CFrame.new(0, -2, 0),
+		Color = Color3.fromRGB(28, 30, 38),
+		Parent = workspace,
+	})
+end
+
+-- Size of the maze grows with the number of players
+local function sizeFor(playerCount: number): (number, number)
+	if playerCount <= 2 then return 10, 6 end
+	if playerCount <= 4 then return 12, 7 end
+	if playerCount <= 6 then return 14, 8 end
+	return 16, 9
+end
+
+function Arena.Build(playerCount: number)
+	ensureGround()
+	if folder then folder:Destroy() end
+
+	local cols, rows = sizeFor(playerCount)
+	local cell = Config.CellSize
+	local seed = math.random(1, 2 ^ 30)
+	local extra = Config.ExtraWallRemovalMin + math.random() * (Config.ExtraWallRemovalMax - Config.ExtraWallRemovalMin)
+	local maze = Maze.generate(seed, cols, rows, cell, extra)
+
+	local f = Instance.new("Folder")
+	f.Name = "Arena"
+
+	-- checkerboard floor tiles
+	for r = 1, rows do
+		for c = 1, cols do
+			local x, z = Maze.cellCenter(maze, r, c)
+			anchoredPart({
+				Name = "Floor",
+				Size = Vector3.new(cell, 1, cell),
+				CFrame = CFrame.new(x, -0.5, z),
+				Color = ((r + c) % 2 == 0) and FLOOR_A or FLOOR_B,
+				Parent = f,
+			})
+		end
+	end
+
+	-- walls: a box per segment plus round posts at the ends (matches the bullet physics exactly)
+	local T, H = Config.WallThickness, Config.WallHeight
+	local posts = {}
+	for _, s in maze.segs do
+		local len = math.max(math.abs(s.x2 - s.x1), math.abs(s.z2 - s.z1))
+		local size = (s.z1 == s.z2) and Vector3.new(len, H, T) or Vector3.new(T, H, len)
+		anchoredPart({
+			Name = "Wall",
+			Size = size,
+			CFrame = CFrame.new((s.x1 + s.x2) / 2, H / 2, (s.z1 + s.z2) / 2),
+			Color = WALL_COLOR,
+			Parent = f,
+		})
+		posts[s.x1 .. "," .. s.z1] = Vector3.new(s.x1, H / 2, s.z1)
+		posts[s.x2 .. "," .. s.z2] = Vector3.new(s.x2, H / 2, s.z2)
+	end
+	for _, pos in posts do
+		anchoredPart({
+			Name = "Post",
+			Shape = Enum.PartType.Cylinder,
+			Size = Vector3.new(H, T, T),
+			CFrame = CFrame.new(pos) * CFrame.Angles(0, 0, math.pi / 2),
+			Color = WALL_COLOR,
+			Parent = f,
+		})
+	end
+
+	f.Parent = workspace
+	folder = f
+
+	-- publish for clients (they rebuild the same maze from the seed)
+	version += 1
+	ReplicatedStorage:SetAttribute("ArenaSeed", seed)
+	ReplicatedStorage:SetAttribute("ArenaCols", cols)
+	ReplicatedStorage:SetAttribute("ArenaRows", rows)
+	ReplicatedStorage:SetAttribute("ArenaCell", cell)
+	ReplicatedStorage:SetAttribute("ArenaExtra", extra)
+	ReplicatedStorage:SetAttribute("ArenaVersion", version)
+
+	return maze, f
+end
+
+-- Picks `n` spawn cells spread as far apart as possible, each facing an open direction.
+function Arena.SpawnPoints(maze, n: number): { CFrame }
+	local chosen = {}
+	local result = {}
+	for i = 1, n do
+		local bestR, bestC, bestScore = 1, 1, -1
+		for _ = 1, 60 do
+			local r, c = math.random(1, maze.rows), math.random(1, maze.cols)
+			local score = math.huge
+			for _, ch in chosen do
+				score = math.min(score, math.abs(ch[1] - r) + math.abs(ch[2] - c))
+			end
+			if #chosen == 0 then score = 0 end
+			if score > bestScore then bestR, bestC, bestScore = r, c, score end
+		end
+		table.insert(chosen, { bestR, bestC })
+		local x, z = Maze.cellCenter(maze, bestR, bestC)
+		local dirs = Maze.openDirections(maze, bestR, bestC)
+		local d = dirs[math.random(1, math.max(1, #dirs))] or { 0, -1 }
+		local pos = Vector3.new(x, 0, z)
+		result[i] = CFrame.lookAt(pos, pos + Vector3.new(d[1], 0, d[2]))
+	end
+	return result
+end
+
+return Arena
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="12">
+        <Properties>
+          <string name="Name">Combat</string>
+          <string name="Source"><![CDATA[-- Tanks, firing, bullets, damage, traits. Server-authoritative:
+-- clients only ask to fire, the server decides where bullets go and what they hit.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Config = require(Shared.Config)
+local Items = require(Shared.Items)
+local BulletSim = require(Shared.BulletSim)
+local TankBuilder = require(Shared.TankBuilder)
+local DataService = require(script.Parent.DataService)
+
+local Combat = {}
+
+type TankState = {
+	player: Player, model: Model, root: BasePart,
+	def: any, gun: any,
+	hp: number, alive: boolean, radius: number,
+	lastFire: number, lastDamage: number, lastShot: number,
+	out: number, kills: number,
+	px: number, pz: number,
+	bar: Frame?, cloaked: boolean,
+}
+
+local tanks: { [Player]: TankState } = {}
+local bullets: { [number]: any } = {}
+local nextBulletId = 0
+local maze = nil
+local active = false
+local remotes: Folder
+local arenaFolder: Instance? = nil
+
+local function now(): number
+	return workspace:GetServerTimeNow()
+end
+
+-- HP bar + name shown over every tank
+local function makeBillboard(t: TankState, color: Color3)
+	local gui = Instance.new("BillboardGui")
+	gui.Name = "TankLabel"
+	gui.Size = UDim2.fromOffset(120, 34)
+	gui.StudsOffset = Vector3.new(0, 3.6, 0) -- camera-relative, so "above" on the top-down screen
+	gui.AlwaysOnTop = true
+	gui.LightInfluence = 0
+	gui.MaxDistance = 1000
+
+	local name = Instance.new("TextLabel")
+	name.Size = UDim2.new(1, 0, 0, 18)
+	name.BackgroundTransparency = 1
+	name.Text = t.player.DisplayName
+	name.TextColor3 = Color3.new(1, 1, 1)
+	name.TextStrokeTransparency = 0.3
+	name.Font = Enum.Font.GothamBold
+	name.TextScaled = true
+	name.Parent = gui
+
+	local back = Instance.new("Frame")
+	back.Position = UDim2.new(0.1, 0, 0, 22)
+	back.Size = UDim2.new(0.8, 0, 0, 8)
+	back.BackgroundColor3 = Color3.fromRGB(30, 30, 35)
+	back.BorderSizePixel = 0
+	back.Parent = gui
+	Instance.new("UICorner", back).CornerRadius = UDim.new(1, 0)
+
+	local fill = Instance.new("Frame")
+	fill.Name = "Fill"
+	fill.Size = UDim2.fromScale(1, 1)
+	fill.BackgroundColor3 = color
+	fill.BorderSizePixel = 0
+	fill.Parent = back
+	Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+	gui.Parent = t.root
+	t.bar = fill
+end
+
+local function updateHP(t: TankState)
+	t.hp = math.clamp(t.hp, 0, t.def.MaxHP)
+	t.model:SetAttribute("HP", math.ceil(t.hp))
+	if t.bar then
+		local frac = t.hp / t.def.MaxHP
+		t.bar.Size = UDim2.fromScale(frac, 1)
+		t.bar.BackgroundColor3 = Color3.fromHSV(0.33 * frac, 0.8, 0.95)
+	end
+end
+
+local function updateAmmo(t: TankState)
+	t.model:SetAttribute("Ammo", math.max(0, t.gun.MaxBullets - t.out))
+end
+
+function Combat.SpawnTank(player: Player, cframe: CFrame)
+	local data = DataService.Get(player)
+	if not data then return end
+	local eq = data.Equipped
+	local model = TankBuilder.build(eq.Tanks, eq.Guns, eq.Colors, eq.Materials, true)
+	model.Name = player.Name
+	local def = Items.GetOr("Tanks", eq.Tanks)
+	local gun = Items.GetOr("Guns", eq.Guns)
+	local root = model.PrimaryPart :: BasePart
+
+	local t: TankState = {
+		player = player, model = model, root = root, def = def, gun = gun,
+		hp = def.MaxHP, alive = true, radius = Items.HitRadius(def),
+		lastFire = -1e9, lastDamage = -1e9, lastShot = now(),
+		out = 0, kills = 0, px = 0, pz = 0, bar = nil, cloaked = false,
+	}
+	tanks[player] = t
+
+	model:SetAttribute("OwnerId", player.UserId)
+	model:SetAttribute("MaxHP", def.MaxHP)
+	model:SetAttribute("Cloaked", false)
+	local colorItem = Items.GetOr("Colors", eq.Colors)
+	makeBillboard(t, colorItem.Color)
+	updateHP(t)
+	updateAmmo(t)
+
+	local y = TankBuilder.HIP_HEIGHT + def.Hull.Y / 2 + 0.1
+	model:PivotTo(CFrame.new(cframe.Position.X, y, cframe.Position.Z) * cframe.Rotation)
+	model.Parent = workspace
+	player.Character = model
+	pcall(function()
+		root:SetNetworkOwner(player)
+	end)
+end
+
+function Combat.Fire(player: Player)
+	local t = tanks[player]
+	if not (active and t and t.alive and maze) then return end
+	local gun, def = t.gun, t.def
+	local tnow = now()
+	-- small tolerance for network jitter
+	if tnow - t.lastFire < gun.Cooldown * 0.85 then return end
+	if t.out >= gun.MaxBullets then return end
+	t.lastFire = tnow
+	t.lastShot = tnow
+
+	local cf = t.root.CFrame
+	local look = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z).Unit
+	local right = Vector3.new(-look.Z, 0, look.X)
+	local pellets = gun.Pellets or 1
+	local spawned = {}
+
+	for i = 1, pellets do
+		if t.out >= gun.MaxBullets then break end
+		local ang = 0
+		if gun.Spread and pellets > 1 then
+			ang = (i - 1) / (pellets - 1) * gun.Spread - gun.Spread / 2
+		end
+		if gun.Jitter then
+			ang += (math.random() * 2 - 1) * gun.Jitter
+		end
+		local c, s = math.cos(ang), math.sin(ang)
+		local dx, dz = look.X * c - look.Z * s, look.X * s + look.Z * c
+		local side = 0
+		if gun.Parallel and pellets > 1 then
+			side = (i - (pellets + 1) / 2) * gun.Parallel
+		end
+		local pos = t.root.Position + right * side
+
+		nextBulletId += 1
+		local b = {
+			id = nextBulletId, owner = player.UserId, ownerPlayer = player,
+			x = pos.X, z = pos.Z, dx = dx, dz = dz,
+			speed = gun.Speed * (def.BulletSpeedMult or 1), radius = gun.Radius,
+			t = tnow, t0 = tnow, life = gun.Life,
+			bounces = 0, maxBounces = gun.MaxBounces,
+			bounceMult = gun.BounceSpeedMult, maxSpeed = gun.MaxSpeed,
+			damage = gun.Damage * (def.DamageMult or 1), safe = true, gunId = gun.Id,
+		}
+		bullets[b.id] = b
+		t.out += 1
+		table.insert(spawned, BulletSim.toData(b))
+	end
+	updateAmmo(t)
+	if #spawned > 0 then
+		remotes.BulletSpawned:FireAllClients(spawned)
+	end
+end
+
+local function kill(t: TankState, killer: Player?)
+	t.alive = false
+	t.hp = 0
+	updateHP(t)
+	local pos = t.root.Position
+
+	local ex = Instance.new("Explosion")
+	ex.Position = pos
+	ex.BlastPressure = 0
+	ex.BlastRadius = 4
+	ex.DestroyJointRadiusPercent = 0
+	ex.ExplosionType = Enum.ExplosionType.NoCraters
+	ex.Parent = workspace
+
+	if t.player.Character == t.model then
+		t.player.Character = nil
+	end
+	TankBuilder.wreck(t.model)
+	t.model.Parent = arenaFolder or workspace
+
+	local msg
+	if killer and killer ~= t.player and tanks[killer] then
+		local k = tanks[killer]
+		k.kills += 1
+		DataService.AddStat(killer, "Kills", 1)
+		local got = DataService.AddCoins(killer, Config.Rewards.Kill)
+		remotes.Notify:FireClient(killer, ("Destroyed %s  +%d coins"):format(t.player.DisplayName, got))
+		msg = ("%s destroyed %s"):format(killer.DisplayName, t.player.DisplayName)
+	elseif killer == t.player then
+		msg = ("%s was hit by their own bullet!"):format(t.player.DisplayName)
+	else
+		msg = ("%s was destroyed"):format(t.player.DisplayName)
+	end
+	remotes.KillFeed:FireAllClients(msg)
+end
+
+local function damage(t: TankState, amount: number, attacker: Player?, x: number, z: number)
+	local before = t.hp
+	t.hp -= amount
+	t.lastDamage = now()
+	remotes.Effect:FireAllClients("hit", x, z)
+
+	if attacker and attacker ~= t.player then
+		local a = tanks[attacker]
+		if a and a.alive and a.def.Trait == "Lifesteal" then
+			a.hp += math.min(amount, before) * a.def.Lifesteal
+			updateHP(a)
+		end
+	end
+
+	if t.hp <= 0 then
+		kill(t, attacker)
+	else
+		updateHP(t)
+	end
+end
+
+local function step(dt: number)
+	local tnow = now()
+
+	for _, t in tanks do
+		if t.alive and t.root.Parent then
+			local p = t.root.Position
+			t.px, t.pz = p.X, p.Z
+		end
+	end
+
+	if maze then
+		local removed = {}
+		for id, b in bullets do
+			local res = BulletSim.advance(maze, b, tnow, function(bb)
+				local owner = tanks[bb.ownerPlayer]
+				if bb.safe then
+					if not owner or not owner.alive then
+						bb.safe = false
+					else
+						local r = owner.radius + bb.radius
+						local ddx, ddz = bb.x - owner.px, bb.z - owner.pz
+						if ddx * ddx + ddz * ddz > r * r then bb.safe = false end
+					end
+				end
+				for _, t in tanks do
+					if t.alive and not (t == owner and bb.safe) then
+						local r = t.radius + bb.radius
+						local ddx, ddz = bb.x - t.px, bb.z - t.pz
+						if ddx * ddx + ddz * ddz < r * r then
+							damage(t, bb.damage, bb.ownerPlayer, bb.x, bb.z)
+							return true
+						end
+					end
+				end
+				return false
+			end)
+			if res then
+				bullets[id] = nil
+				table.insert(removed, id)
+				local owner = tanks[b.ownerPlayer]
+				if owner then
+					owner.out = math.max(0, owner.out - 1)
+					if owner.model.Parent then updateAmmo(owner) end
+				end
+			end
+		end
+		if #removed > 0 then
+			remotes.BulletRemoved:FireAllClients(removed)
+		end
+	end
+
+	-- tank traits
+	for _, t in tanks do
+		if t.alive then
+			local trait = t.def.Trait
+			if trait == "Regen" and t.hp < t.def.MaxHP and tnow - t.lastDamage >= t.def.RegenDelay then
+				local old = math.ceil(t.hp)
+				t.hp += t.def.RegenPerSec * dt
+				if math.ceil(math.min(t.hp, t.def.MaxHP)) ~= old then updateHP(t) end
+			elseif trait == "Cloak" then
+				local cloaked = tnow - math.max(t.lastShot, t.lastDamage) >= t.def.CloakDelay
+				if cloaked ~= t.cloaked then
+					t.cloaked = cloaked
+					t.model:SetAttribute("Cloaked", cloaked)
+				end
+			end
+			-- safety net: anything that leaves the arena (falls through, exploits) is destroyed
+			if maze and t.root.Parent then
+				local p = t.root.Position
+				local hx, hz = maze.cols * maze.cell / 2 + 4, maze.rows * maze.cell / 2 + 4
+				if math.abs(p.X) > hx or math.abs(p.Z) > hz or p.Y < -20 or p.Y > 40 then
+					kill(t, nil)
+				end
+			end
+		end
+	end
+end
+
+-- PUBLIC -----------------------------------------------------
+function Combat.SetArena(m, folder: Instance?)
+	maze = m
+	arenaFolder = folder
+end
+
+function Combat.SetActive(on: boolean)
+	active = on
+end
+
+function Combat.Alive(): { TankState }
+	local list = {}
+	for player, t in tanks do
+		if t.alive and player.Parent then table.insert(list, t) end
+	end
+	return list
+end
+
+function Combat.Participants(): { Player }
+	local list = {}
+	for player in tanks do
+		if player.Parent then table.insert(list, player) end
+	end
+	return list
+end
+
+function Combat.Clear()
+	for player, t in tanks do
+		if player.Character == t.model then player.Character = nil end
+		t.model:Destroy()
+	end
+	table.clear(tanks)
+	table.clear(bullets)
+	remotes.BulletRemoved:FireAllClients("all")
+end
+
+function Combat.Init(remoteFolder: Folder)
+	remotes = remoteFolder
+	remotes.Fire.OnServerEvent:Connect(Combat.Fire)
+	RunService.Heartbeat:Connect(step)
+	Players.PlayerRemoving:Connect(function(player)
+		local t = tanks[player]
+		if t then
+			t.alive = false
+			t.model:Destroy()
+			tanks[player] = nil
+		end
+	end)
+end
+
+return Combat
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="13">
+        <Properties>
+          <string name="Name">DataService</string>
+          <string name="Source"><![CDATA[-- Player profiles: coins, owned items, equipped loadout, stats.
+-- Saved with DataStoreService. Also handles shop purchases and Robux receipts.
+local Players = game:GetService("Players")
+local DataStoreService = game:GetService("DataStoreService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Config = require(Shared.Config)
+local Items = require(Shared.Items)
+
+local DataService = {}
+
+local profiles: { [Player]: any } = {}
+local canSave: { [Player]: boolean } = {}
+local remotes: Folder
+
+local store
+do
+	local ok, result = pcall(function()
+		return DataStoreService:GetDataStore(Config.DataStoreName)
+	end)
+	if ok then
+		store = result
+	else
+		warn("[TankBounce] DataStore unavailable (in Studio: Game Settings > Security > Enable Studio Access to API Services). Progress will not save.", result)
+	end
+end
+
+local function defaultProfile()
+	local p = {
+		Coins = Config.StartingCoins,
+		Owned = {},
+		Equipped = table.clone(Items.Defaults),
+		Stats = { Wins = 0, Kills = 0, Rounds = 0 },
+		Receipts = {},
+	}
+	for _, cat in Items.Categories do
+		p.Owned[cat] = {}
+		for _, item in Items[cat] do
+			if item.Price == 0 then p.Owned[cat][item.Id] = true end
+		end
+	end
+	-- give new players a random free color so lobbies look varied
+	local free = {}
+	for id in p.Owned.Colors do table.insert(free, id) end
+	table.sort(free)
+	p.Equipped.Colors = free[math.random(1, #free)]
+	return p
+end
+
+-- fill in anything missing from old/corrupt saves
+local function reconcile(data)
+	local def = defaultProfile()
+	if type(data) ~= "table" then return def end
+	data.Coins = tonumber(data.Coins) or def.Coins
+	data.Owned = type(data.Owned) == "table" and data.Owned or {}
+	data.Equipped = type(data.Equipped) == "table" and data.Equipped or {}
+	data.Stats = type(data.Stats) == "table" and data.Stats or def.Stats
+	data.Receipts = type(data.Receipts) == "table" and data.Receipts or {}
+	for _, cat in Items.Categories do
+		data.Owned[cat] = type(data.Owned[cat]) == "table" and data.Owned[cat] or {}
+		for id in def.Owned[cat] do data.Owned[cat][id] = true end -- free items
+		local eq = data.Equipped[cat]
+		if not (Items.Get(cat, eq) and data.Owned[cat][eq]) then
+			data.Equipped[cat] = def.Equipped[cat]
+		end
+	end
+	for k, v in def.Stats do
+		data.Stats[k] = tonumber(data.Stats[k]) or v
+	end
+	return data
+end
+
+local function updateLeaderstats(player: Player)
+	local data = profiles[player]
+	local ls = player:FindFirstChild("leaderstats")
+	if not (data and ls) then return end
+	ls.Coins.Value = data.Coins
+	ls.Wins.Value = data.Stats.Wins
+	ls.Kills.Value = data.Stats.Kills
+end
+
+function DataService.Sync(player: Player)
+	local data = profiles[player]
+	if not data then return end
+	updateLeaderstats(player)
+	player:SetAttribute("Coins", data.Coins)
+	remotes.ProfileUpdated:FireClient(player, data)
+end
+
+function DataService.Get(player: Player)
+	return profiles[player]
+end
+
+function DataService.WaitFor(player: Player, timeout: number?)
+	local start = os.clock()
+	while not profiles[player] and player.Parent and os.clock() - start < (timeout or 15) do
+		task.wait(0.1)
+	end
+	return profiles[player]
+end
+
+function DataService.Save(player: Player): boolean
+	local data = profiles[player]
+	if not (store and data and canSave[player]) then return false end
+	local ok, err = pcall(function()
+		store:SetAsync("u_" .. player.UserId, data)
+	end)
+	if not ok then warn("[TankBounce] Save failed for", player.Name, err) end
+	return ok
+end
+
+-- amount is multiplied by VIP bonus unless raw = true
+function DataService.AddCoins(player: Player, amount: number, raw: boolean?)
+	local data = profiles[player]
+	if not data then return 0 end
+	if not raw and player:GetAttribute("VIP") then
+		amount *= Config.VipCoinMultiplier
+	end
+	data.Coins += amount
+	DataService.Sync(player)
+	return amount
+end
+
+function DataService.AddStat(player: Player, stat: string, n: number)
+	local data = profiles[player]
+	if not data then return end
+	data.Stats[stat] = (data.Stats[stat] or 0) + n
+	updateLeaderstats(player)
+end
+
+-- SHOP -------------------------------------------------------
+local function shopRequest(player: Player, action: any, category: any, id: any)
+	local data = profiles[player]
+	if not data then return false, "Still loading..." end
+	if type(category) ~= "string" or type(id) ~= "string" then return false, "Bad request" end
+	local item = Items.Get(category, id)
+	if not item then return false, "Unknown item" end
+
+	if action == "Buy" then
+		if data.Owned[category][id] then return false, "You already own that" end
+		if data.Coins < item.Price then
+			return false, ("Need %d more coins"):format(item.Price - data.Coins)
+		end
+		data.Coins -= item.Price
+		data.Owned[category][id] = true
+		data.Equipped[category] = id
+		DataService.Sync(player)
+		task.spawn(DataService.Save, player)
+		return true, "Bought " .. item.Name .. "!"
+	elseif action == "Equip" then
+		if not data.Owned[category][id] then return false, "You don't own that" end
+		data.Equipped[category] = id
+		DataService.Sync(player)
+		return true, "Equipped " .. item.Name .. (player.Character and " (next round)" or "")
+	end
+	return false, "Bad action"
+end
+
+-- ROBUX ------------------------------------------------------
+local function findPack(productId: number)
+	for _, pack in Config.CoinPacks do
+		if pack.ProductId ~= 0 and pack.ProductId == productId then return pack end
+	end
+	return nil
+end
+
+local function processReceipt(info)
+	local player = Players:GetPlayerByUserId(info.PlayerId)
+	if not player then return Enum.ProductPurchaseDecision.NotProcessedYet end
+	local data = DataService.WaitFor(player, 10)
+	if not data then return Enum.ProductPurchaseDecision.NotProcessedYet end
+
+	local receiptId = tostring(info.PurchaseId)
+	if table.find(data.Receipts, receiptId) then
+		return Enum.ProductPurchaseDecision.PurchaseGranted
+	end
+
+	local pack = findPack(info.ProductId)
+	if not pack then
+		warn("[TankBounce] Unknown developer product", info.ProductId)
+		return Enum.ProductPurchaseDecision.NotProcessedYet
+	end
+
+	data.Coins += pack.Coins
+	table.insert(data.Receipts, receiptId)
+	while #data.Receipts > 50 do table.remove(data.Receipts, 1) end
+
+	-- only confirm the purchase once it's safely saved (or we can't save at all, e.g. Studio)
+	if canSave[player] and store and not DataService.Save(player) then
+		data.Coins -= pack.Coins
+		table.remove(data.Receipts)
+		return Enum.ProductPurchaseDecision.NotProcessedYet
+	end
+	DataService.Sync(player)
+	remotes.Notify:FireClient(player, ("+%d coins! Thanks for your support!"):format(pack.Coins))
+	return Enum.ProductPurchaseDecision.PurchaseGranted
+end
+
+local function checkVip(player: Player)
+	if Config.VipGamepassId == 0 then return end
+	local ok, owns = pcall(function()
+		return MarketplaceService:UserOwnsGamePassAsync(player.UserId, Config.VipGamepassId)
+	end)
+	if ok and owns then player:SetAttribute("VIP", true) end
+end
+
+-- LIFECYCLE --------------------------------------------------
+local function onPlayerAdded(player: Player)
+	local ls = Instance.new("Folder")
+	ls.Name = "leaderstats"
+	for _, name in { "Coins", "Wins", "Kills" } do
+		local v = Instance.new("IntValue")
+		v.Name = name
+		v.Parent = ls
+	end
+	ls.Parent = player
+
+	task.spawn(checkVip, player)
+
+	local data, loaded = nil, false
+	if store then
+		for attempt = 1, 3 do
+			local ok, result = pcall(function()
+				return store:GetAsync("u_" .. player.UserId)
+			end)
+			if ok then
+				data, loaded = result, true
+				break
+			end
+			warn("[TankBounce] Load attempt", attempt, "failed:", result)
+			task.wait(2)
+		end
+	end
+	if not player.Parent then return end
+	-- never overwrite a save we failed to read
+	canSave[player] = loaded
+	profiles[player] = reconcile(data)
+	DataService.Sync(player)
+end
+
+function DataService.Init(remoteFolder: Folder)
+	remotes = remoteFolder
+
+	remotes.GetProfile.OnServerInvoke = function(player)
+		return DataService.WaitFor(player)
+	end
+	remotes.Shop.OnServerInvoke = shopRequest
+	MarketplaceService.ProcessReceipt = processReceipt
+
+	MarketplaceService.PromptGamePassPurchaseFinished:Connect(function(player, passId, purchased)
+		if purchased and passId == Config.VipGamepassId then
+			player:SetAttribute("VIP", true)
+			remotes.Notify:FireClient(player, "VIP unlocked! You now earn x" .. Config.VipCoinMultiplier .. " coins.")
+		end
+	end)
+
+	Players.PlayerAdded:Connect(onPlayerAdded)
+	for _, p in Players:GetPlayers() do task.spawn(onPlayerAdded, p) end
+
+	Players.PlayerRemoving:Connect(function(player)
+		DataService.Save(player)
+		profiles[player] = nil
+		canSave[player] = nil
+	end)
+
+	game:BindToClose(function()
+		local threads = {}
+		for _, p in Players:GetPlayers() do
+			table.insert(threads, task.spawn(DataService.Save, p))
+		end
+		task.wait(3)
+	end)
+
+	-- autosave
+	task.spawn(function()
+		while true do
+			task.wait(120)
+			for _, p in Players:GetPlayers() do task.spawn(DataService.Save, p) end
+		end
+	end)
+end
+
+return DataService
+]]></string>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="SoundService" referent="14">
+    <Properties>
+      <string name="Name">SoundService</string>
+    </Properties>
+  </Item>
+  <Item class="StarterGui" referent="15">
+    <Properties>
+      <string name="Name">StarterGui</string>
+    </Properties>
+  </Item>
+  <Item class="StarterPlayer" referent="16">
+    <Properties>
+      <string name="Name">StarterPlayer</string>
+    </Properties>
+    <Item class="StarterPlayerScripts" referent="17">
+      <Properties>
+        <string name="Name">StarterPlayerScripts</string>
+      </Properties>
+      <Item class="LocalScript" referent="18">
+        <Properties>
+          <string name="Name">Client</string>
+          <string name="Source"><![CDATA[-- TANK BOUNCE - client entry point
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local StarterGui = game:GetService("StarterGui")
+
+local remotes = ReplicatedStorage:WaitForChild("Remotes")
+
+-- hide default Roblox UI we don't use
+pcall(function()
+	StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Health, false)
+	StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, false)
+end)
+task.spawn(function()
+	-- the reset button would just break your tank, so turn it off (SetCore can fail early, so retry)
+	for _ = 1, 10 do
+		if pcall(StarterGui.SetCore, StarterGui, "ResetButtonCallback", false) then break end
+		task.wait(1)
+	end
+end)
+
+local ArenaClient = require(script.ArenaClient)
+local CameraController = require(script.CameraController)
+local Controls = require(script.Controls)
+local Bullets = require(script.Bullets)
+local TankFx = require(script.TankFx)
+local UI = require(script.UI)
+
+ArenaClient.Init()
+CameraController.Init()
+Bullets.Init(remotes)
+TankFx.Init()
+UI.Init(remotes)
+Controls.Init(remotes)
+]]></string>
+        </Properties>
+        <Item class="ModuleScript" referent="19">
+          <Properties>
+            <string name="Name">ArenaClient</string>
+            <string name="Source"><![CDATA[-- Rebuilds the same maze the server built (from the published seed),
+-- so this client can predict bullet bounces locally.
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Maze = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Maze"))
+
+local ArenaClient = {}
+ArenaClient.maze = nil
+
+local function rebuild()
+	local seed = ReplicatedStorage:GetAttribute("ArenaSeed")
+	if not seed then return end
+	ArenaClient.maze = Maze.generate(
+		seed,
+		ReplicatedStorage:GetAttribute("ArenaCols"),
+		ReplicatedStorage:GetAttribute("ArenaRows"),
+		ReplicatedStorage:GetAttribute("ArenaCell"),
+		ReplicatedStorage:GetAttribute("ArenaExtra")
+	)
+end
+
+function ArenaClient.Init()
+	ReplicatedStorage:GetAttributeChangedSignal("ArenaVersion"):Connect(rebuild)
+	rebuild()
+end
+
+-- arena size in studs (with defaults before the first arena exists)
+function ArenaClient.Size(): (number, number)
+	local cols = ReplicatedStorage:GetAttribute("ArenaCols") or 10
+	local rows = ReplicatedStorage:GetAttribute("ArenaRows") or 6
+	local cell = ReplicatedStorage:GetAttribute("ArenaCell") or 12
+	return cols * cell, rows * cell
+end
+
+return ArenaClient
+]]></string>
+          </Properties>
+        </Item>
+        <Item class="ModuleScript" referent="20">
+          <Properties>
+            <string name="Name">Bullets</string>
+            <string name="Source"><![CDATA[-- Draws bullets. The server sends spawn data once; this client simulates the
+-- exact same bounces locally (BulletSim is deterministic), so bullets are smooth.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Config = require(Shared.Config)
+local Items = require(Shared.Items)
+local BulletSim = require(Shared.BulletSim)
+local ArenaClient = require(script.Parent.ArenaClient)
+
+local Bullets = {}
+
+local live: { [number]: { b: any, part: BasePart } } = {}
+local folder: Folder
+
+local function ownerColor(userId: number): Color3
+	local p = Players:GetPlayerByUserId(userId)
+	local char = p and p.Character
+	local colorId = char and char:GetAttribute("ColorId")
+	local item = Items.GetOr("Colors", colorId)
+	if item.Rainbow then return Items.RainbowColor(userId % 7 / 7) end
+	return item.Color
+end
+
+local function makePart(b, color: Color3): BasePart
+	local p = Instance.new("Part")
+	p.Shape = Enum.PartType.Ball
+	p.Size = Vector3.one * b.radius * 2
+	p.Material = Enum.Material.Neon
+	p.Color = color
+	p.Anchored = true
+	p.CanCollide = false
+	p.CanQuery = false
+	p.CanTouch = false
+	p.CastShadow = false
+	p.Position = Vector3.new(b.x, Config.BulletHeight, b.z)
+
+	local a0 = Instance.new("Attachment")
+	a0.Position = Vector3.new(b.radius * 0.6, 0, 0)
+	a0.Parent = p
+	local a1 = Instance.new("Attachment")
+	a1.Position = Vector3.new(-b.radius * 0.6, 0, 0)
+	a1.Parent = p
+	local trail = Instance.new("Trail")
+	trail.Attachment0 = a0
+	trail.Attachment1 = a1
+	trail.Lifetime = 0.12
+	trail.Color = ColorSequence.new(color)
+	trail.Transparency = NumberSequence.new(0.3, 1)
+	trail.LightEmission = 0.6
+	trail.FaceCamera = true
+	trail.Parent = p
+
+	p.Parent = folder
+	return p
+end
+
+local function remove(id: number)
+	local e = live[id]
+	if e then
+		e.part:Destroy()
+		live[id] = nil
+	end
+end
+
+local function hitEffect(x: number, z: number)
+	local p = Instance.new("Part")
+	p.Shape = Enum.PartType.Ball
+	p.Size = Vector3.one * 0.6
+	p.Material = Enum.Material.Neon
+	p.Color = Color3.fromRGB(255, 220, 120)
+	p.Anchored = true
+	p.CanCollide = false
+	p.CanQuery = false
+	p.CastShadow = false
+	p.Position = Vector3.new(x, Config.BulletHeight, z)
+	p.Parent = folder
+	local tw = TweenService:Create(p, TweenInfo.new(0.25), { Size = Vector3.one * 4, Transparency = 1 })
+	tw:Play()
+	tw.Completed:Connect(function() p:Destroy() end)
+end
+
+function Bullets.Init(remotes: Folder)
+	folder = Instance.new("Folder")
+	folder.Name = "ClientBullets"
+	folder.Parent = workspace
+
+	remotes.BulletSpawned.OnClientEvent:Connect(function(list)
+		for _, d in list do
+			local b = BulletSim.fromData(d)
+			live[b.id] = { b = b, part = makePart(b, ownerColor(b.owner)) }
+		end
+	end)
+
+	remotes.BulletRemoved.OnClientEvent:Connect(function(ids)
+		if ids == "all" then
+			for id in live do remove(id) end
+		else
+			for _, id in ids do remove(id) end
+		end
+	end)
+
+	remotes.Effect.OnClientEvent:Connect(function(kind, x, z)
+		if kind == "hit" then hitEffect(x, z) end
+	end)
+
+	RunService.RenderStepped:Connect(function()
+		local maze = ArenaClient.maze
+		if not maze then return end
+		local now = workspace:GetServerTimeNow()
+		for id, e in live do
+			local res = BulletSim.advance(maze, e.b, now)
+			if res == "expired" then
+				remove(id)
+			else
+				e.part.Position = Vector3.new(e.b.x, Config.BulletHeight, e.b.z)
+			end
+		end
+	end)
+end
+
+return Bullets
+]]></string>
+          </Properties>
+        </Item>
+        <Item class="ModuleScript" referent="21">
+          <Properties>
+            <string name="Name">CameraController</string>
+            <string name="Source"><![CDATA[-- Fixed top-down camera that always fits the whole arena on screen (like the original game).
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Config = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Config"))
+local ArenaClient = require(script.Parent.ArenaClient)
+
+local CameraController = {}
+
+function CameraController.Init()
+	RunService:BindToRenderStep("TankCamera", Enum.RenderPriority.Camera.Value + 1, function()
+		local cam = workspace.CurrentCamera
+		if not cam then return end
+		cam.CameraType = Enum.CameraType.Scriptable
+		cam.FieldOfView = 35
+		local w, d = ArenaClient.Size()
+		local vp = cam.ViewportSize
+		local aspect = vp.X / math.max(vp.Y, 1)
+		-- leave room for the top bar and bottom HUD
+		local halfV = math.max((d / 2 + 2) * 1.18, (w / 2 + 2) / aspect)
+		local height = halfV / math.tan(math.rad(cam.FieldOfView) / 2) + Config.WallHeight
+		cam.CFrame = CFrame.lookAt(Vector3.new(0, height, 0), Vector3.zero, Vector3.new(0, 0, -1))
+	end)
+end
+
+return CameraController
+]]></string>
+          </Properties>
+        </Item>
+        <Item class="ModuleScript" referent="22">
+          <Properties>
+            <string name="Name">Controls</string>
+            <string name="Source"><![CDATA[-- Tank-style driving: forward/back + rotate (like the original LÖVE game).
+-- Keyboard: WASD or Arrows, Space/F/Left-click to fire.
+-- Gamepad: left stick drives, RT or A fires.
+-- Touch: thumbstick (tank turns toward where you push, then drives) + on-screen FIRE button.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Items = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Items"))
+
+local Controls = {}
+
+local player = Players.LocalPlayer
+local held: { [any]: boolean } = {}
+local lastFire = 0
+local yaw = 0
+local currentChar: Model? = nil
+local touchMode = false
+
+local FIRE_KEYS = {
+	[Enum.KeyCode.Space] = true,
+	[Enum.KeyCode.F] = true,
+	[Enum.KeyCode.ButtonA] = true,
+}
+
+local function key(k: Enum.KeyCode): boolean
+	return UserInputService:IsKeyDown(k)
+end
+
+local function setupCharacter(char: Model)
+	currentChar = char
+	local root = char:WaitForChild("HumanoidRootPart", 5) :: BasePart?
+	local hum = char:WaitForChild("Humanoid", 5) :: Humanoid?
+	if not (root and hum) then return end
+	local _, y, _ = root.CFrame:ToOrientation()
+	yaw = y
+	hum.AutoRotate = false
+	for _, state in {
+		Enum.HumanoidStateType.Jumping, Enum.HumanoidStateType.FallingDown,
+		Enum.HumanoidStateType.Ragdoll, Enum.HumanoidStateType.Climbing,
+		Enum.HumanoidStateType.Swimming, Enum.HumanoidStateType.Seated,
+	} do
+		hum:SetStateEnabled(state, false)
+	end
+end
+
+function Controls.Init(remotes: Folder)
+	touchMode = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+
+	local PlayerModule = require(player:WaitForChild("PlayerScripts"):WaitForChild("PlayerModule"))
+	local defaultControls = PlayerModule:GetControls()
+	Controls.defaultControls = defaultControls
+	if not touchMode then
+		defaultControls:Disable()
+	end
+
+	UserInputService.InputBegan:Connect(function(input, processed)
+		if processed then return end
+		if FIRE_KEYS[input.KeyCode] then held[input.KeyCode] = true end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then held.Mouse = true end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if FIRE_KEYS[input.KeyCode] then held[input.KeyCode] = nil end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then held.Mouse = nil end
+	end)
+
+	-- RT on gamepads + the on-screen FIRE button on touch devices
+	ContextActionService:BindAction("TankFire", function(_, state)
+		if state == Enum.UserInputState.Begin then
+			held.Action = true
+		elseif state == Enum.UserInputState.End or state == Enum.UserInputState.Cancel then
+			held.Action = nil
+		end
+		return Enum.ContextActionResult.Sink
+	end, true, Enum.KeyCode.ButtonR2)
+	ContextActionService:SetTitle("TankFire", "FIRE")
+	ContextActionService:SetPosition("TankFire", UDim2.new(1, -150, 1, -150))
+
+	player.CharacterAdded:Connect(setupCharacter)
+	if player.Character then task.spawn(setupCharacter, player.Character) end
+
+	RunService:BindToRenderStep("TankDrive", Enum.RenderPriority.Input.Value + 1, function(dt)
+		local char = player.Character
+		if not char or char ~= currentChar then return end
+		local root = char.PrimaryPart
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if not (root and hum) then return end
+		local tank = Items.GetOr("Tanks", char:GetAttribute("TankId"))
+		local gun = Items.GetOr("Guns", char:GetAttribute("GunId"))
+
+		if touchMode then
+			-- read the on-screen thumbstick ourselves (the camera looks straight down, so
+			-- Roblox's camera-relative movement can't be trusted). Screen up = -Z, right = +X.
+			local mv = Controls.defaultControls:GetMoveVector()
+			local dir = Vector3.new(mv.X, 0, mv.Z)
+			if dir.Magnitude > 0.1 then
+				local target = math.atan2(-dir.X, -dir.Z)
+				local diff = (target - yaw + math.pi) % (2 * math.pi) - math.pi
+				local maxTurn = tank.Turn * dt
+				yaw += math.clamp(diff, -maxTurn, maxTurn)
+				root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, yaw, 0)
+				local facing = math.abs(diff) < math.rad(60)
+				hum:Move(facing and root.CFrame.LookVector * math.min(1, dir.Magnitude) or Vector3.zero, false)
+			else
+				hum:Move(Vector3.zero, false)
+			end
+		else
+			local throttle, turn = 0, 0
+			local typing = UserInputService:GetFocusedTextBox() ~= nil
+			if not typing then
+				if key(Enum.KeyCode.W) or key(Enum.KeyCode.Up) then throttle += 1 end
+				if key(Enum.KeyCode.S) or key(Enum.KeyCode.Down) then throttle -= 1 end
+				if key(Enum.KeyCode.A) or key(Enum.KeyCode.Left) then turn -= 1 end
+				if key(Enum.KeyCode.D) or key(Enum.KeyCode.Right) then turn += 1 end
+			end
+			for _, inputObj in UserInputService:GetGamepadState(Enum.UserInputType.Gamepad1) do
+				if inputObj.KeyCode == Enum.KeyCode.Thumbstick1 and inputObj.Position.Magnitude > 0.2 then
+					throttle += inputObj.Position.Y
+					turn += inputObj.Position.X
+				end
+			end
+			throttle = math.clamp(throttle, -1, 1)
+			turn = math.clamp(turn, -1, 1)
+
+			yaw -= turn * tank.Turn * dt
+			root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, yaw, 0)
+			local mag = throttle >= 0 and throttle or throttle * 0.7 -- reversing is slower
+			hum:Move(root.CFrame.LookVector * mag, false)
+		end
+
+		-- firing (held = auto-fire at the gun's rate; the server double-checks everything)
+		if next(held) ~= nil and (char:GetAttribute("Ammo") or 0) > 0 and os.clock() - lastFire >= gun.Cooldown then
+			lastFire = os.clock()
+			remotes.Fire:FireServer()
+		end
+	end)
+end
+
+return Controls
+]]></string>
+          </Properties>
+        </Item>
+        <Item class="ModuleScript" referent="23">
+          <Properties>
+            <string name="Name">TankFx</string>
+            <string name="Source"><![CDATA[-- Client-side tank visuals: rainbow paint animation and Phantom cloaking.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Items = require(Shared.Items)
+local TankBuilder = require(Shared.TankBuilder)
+
+local TankFx = {}
+local localPlayer = Players.LocalPlayer
+
+function TankFx.Init()
+	RunService.RenderStepped:Connect(function()
+		for _, p in Players:GetPlayers() do
+			local char = p.Character
+			if char and char.Parent then
+				-- rainbow skin
+				local colorItem = Items.Get("Colors", char:GetAttribute("ColorId"))
+				if colorItem and colorItem.Rainbow then
+					TankBuilder.paint(char, colorItem.Id, char:GetAttribute("MaterialId"), Items.RainbowColor(p.UserId % 7 / 7))
+				end
+				-- cloak: enemies almost can't see you, you see yourself as a ghost
+				local cloaked = char:GetAttribute("Cloaked") == true
+				local mod = 0
+				if cloaked then
+					mod = (p == localPlayer) and 0.6 or 0.97
+				end
+				for _, d in char:GetDescendants() do
+					if d:IsA("BasePart") then
+						d.LocalTransparencyModifier = mod
+					elseif d:IsA("BillboardGui") then
+						d.Enabled = not (cloaked and p ~= localPlayer)
+					end
+				end
+			end
+		end
+	end)
+end
+
+return TankFx
+]]></string>
+          </Properties>
+        </Item>
+        <Item class="ModuleScript" referent="24">
+          <Properties>
+            <string name="Name">UI</string>
+            <string name="Source"><![CDATA[-- HUD (status, coins, HP, ammo), notifications, kill feed, and the Shop.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Config = require(Shared.Config)
+local Items = require(Shared.Items)
+local TankBuilder = require(Shared.TankBuilder)
+
+local UI = {}
+
+local player = Players.LocalPlayer
+local remotes: Folder
+local profile: any = nil
+
+-- palette
+local BG = Color3.fromRGB(20, 22, 29)
+local PANEL = Color3.fromRGB(32, 35, 46)
+local CARD = Color3.fromRGB(42, 46, 60)
+local TEXT = Color3.fromRGB(235, 236, 240)
+local MUTED = Color3.fromRGB(150, 155, 170)
+local GOLD = Color3.fromRGB(255, 205, 70)
+local GREEN = Color3.fromRGB(90, 215, 120)
+local BLUE = Color3.fromRGB(80, 140, 255)
+local RED = Color3.fromRGB(235, 80, 80)
+
+-- tiny helper for building instances
+local function new(class: string, props: { [string]: any }?, children: { Instance }?): any
+	local inst = Instance.new(class)
+	local parent = nil
+	for k, v in props or {} do
+		if k == "Parent" then parent = v else (inst :: any)[k] = v end
+	end
+	for _, c in children or {} do c.Parent = inst end
+	if parent then inst.Parent = parent end
+	return inst
+end
+local function corner(px: number?) return new("UICorner", { CornerRadius = UDim.new(0, px or 8) }) end
+local function pad(px: number)
+	return new("UIPadding", {
+		PaddingTop = UDim.new(0, px), PaddingBottom = UDim.new(0, px),
+		PaddingLeft = UDim.new(0, px), PaddingRight = UDim.new(0, px),
+	})
+end
+local function label(props): TextLabel
+	local base = {
+		BackgroundTransparency = 1, TextColor3 = TEXT, Font = Enum.Font.GothamBold,
+		TextSize = 16, TextXAlignment = Enum.TextXAlignment.Left,
+	}
+	for k, v in props do base[k] = v end
+	return new("TextLabel", base)
+end
+local function button(props): TextButton
+	local base = {
+		BackgroundColor3 = BLUE, TextColor3 = Color3.new(1, 1, 1), Font = Enum.Font.GothamBold,
+		TextSize = 16, AutoButtonColor = true,
+	}
+	for k, v in props do base[k] = v end
+	local b = new("TextButton", base)
+	corner(6).Parent = b
+	return b
+end
+
+local gui: ScreenGui
+local coinsLabel: TextLabel
+local statusLabel: TextLabel
+local timerLabel: TextLabel
+local banner: TextLabel
+local toastHolder: Frame
+local feedHolder: Frame
+local hud: Frame
+local hpFill: Frame
+local hpText: TextLabel
+local loadoutText: TextLabel
+local ammoHolder: Frame
+local hintLabel: TextLabel
+
+-- NOTIFICATIONS ----------------------------------------------
+local function toast(text: string, color: Color3?)
+	local l = label({
+		Size = UDim2.new(1, 0, 0, 30), Text = text, TextColor3 = color or TEXT,
+		TextXAlignment = Enum.TextXAlignment.Center, TextSize = 18,
+		BackgroundColor3 = BG, BackgroundTransparency = 0.25, Parent = toastHolder,
+	})
+	corner(6).Parent = l
+	task.delay(2.5, function()
+		local tw = TweenService:Create(l, TweenInfo.new(0.5), { TextTransparency = 1, BackgroundTransparency = 1 })
+		tw:Play()
+		tw.Completed:Wait()
+		l:Destroy()
+	end)
+end
+
+local function killFeed(text: string)
+	local l = label({
+		Size = UDim2.new(1, 0, 0, 24), Text = text, TextSize = 14,
+		TextXAlignment = Enum.TextXAlignment.Right, TextStrokeTransparency = 0.5, Parent = feedHolder,
+	})
+	local items = {}
+	for _, c in feedHolder:GetChildren() do
+		if c:IsA("TextLabel") then table.insert(items, c) end
+	end
+	if #items > 5 then items[1]:Destroy() end
+	task.delay(6, function()
+		if l.Parent then l:Destroy() end
+	end)
+end
+
+local function showBanner(text: string, color: Color3?)
+	banner.Text = text
+	banner.TextColor3 = color or TEXT
+	banner.TextTransparency = 0
+	banner.TextStrokeTransparency = 0.4
+	banner.Visible = true
+	task.delay(2.2, function()
+		if banner.Text == text then
+			TweenService:Create(banner, TweenInfo.new(0.6), { TextTransparency = 1, TextStrokeTransparency = 1 }):Play()
+		end
+	end)
+end
+
+-- SHOP -------------------------------------------------------
+local shop = {
+	frame = nil :: Frame?,
+	tab = "Tanks",
+	selected = {} :: { [string]: string },
+	grid = nil :: ScrollingFrame?,
+	tabButtons = {} :: { [string]: TextButton },
+	viewport = nil :: ViewportFrame?,
+	previewModel = nil :: Model?,
+	previewKey = "",
+	infoTitle = nil :: TextLabel?,
+	infoText = nil :: TextLabel?,
+	coins = nil :: TextLabel?,
+}
+
+local TABS = { "Tanks", "Guns", "Colors", "Materials", "Robux" }
+
+local function previewLoadout()
+	local l = table.clone(profile and profile.Equipped or Items.Defaults)
+	for cat, id in shop.selected do l[cat] = id end
+	return l
+end
+
+local function statsText(cat: string, item): string
+	if cat == "Tanks" then
+		local s = ("HP %d   Speed %d   Turn %.1f\nDamage x%.1f"):format(item.MaxHP, item.Speed, item.Turn, item.DamageMult or 1)
+		if item.BulletSpeedMult then s ..= ("   Bullet speed x%.2f"):format(item.BulletSpeedMult) end
+		return s
+	elseif cat == "Guns" then
+		local dmg = item.Damage
+		if (item.Pellets or 1) > 1 then dmg = ("%dx%d"):format(item.Damage, item.Pellets) end
+		return ("Damage %s   Ammo %d\nFire rate %.1f/s   Speed %d\nBounces %s"):format(
+			tostring(dmg), item.MaxBullets, 1 / item.Cooldown, item.Speed,
+			item.MaxBounces and tostring(item.MaxBounces) or "unlimited")
+	end
+	return ""
+end
+
+local function refreshPreview()
+	if not shop.viewport then return end
+	local l = previewLoadout()
+	local key = l.Tanks .. l.Guns .. l.Colors .. l.Materials
+	if key ~= shop.previewKey then
+		shop.previewKey = key
+		if shop.previewModel then shop.previewModel:Destroy() end
+		local m = TankBuilder.build(l.Tanks, l.Guns, l.Colors, l.Materials, false)
+		for _, d in m:GetDescendants() do
+			if d:IsA("BasePart") then d.Anchored = true end
+		end
+		m.Parent = shop.viewport
+		shop.previewModel = m
+	end
+	-- info about the tank + gun being previewed
+	local tank = Items.GetOr("Tanks", l.Tanks)
+	local gun = Items.GetOr("Guns", l.Guns)
+	if shop.infoTitle and shop.infoText then
+		shop.infoTitle.Text = tank.Name .. "  +  " .. gun.Name
+		shop.infoText.Text = tank.Desc .. "\n" .. statsText("Tanks", tank) .. "\n\n" .. gun.Desc .. "\n" .. statsText("Guns", gun)
+	end
+end
+
+local function doShop(action: string, cat: string, id: string)
+	local ok, msg = remotes.Shop:InvokeServer(action, cat, id)
+	toast(msg, ok and GREEN or RED)
+end
+
+local function makeCard(cat: string, item)
+	local owned = profile.Owned[cat][item.Id]
+	local equipped = profile.Equipped[cat] == item.Id
+	local selected = shop.selected[cat] == item.Id
+
+	local card = new("TextButton", {
+		Text = "", AutoButtonColor = false, BackgroundColor3 = CARD, LayoutOrder = item.Index,
+		Parent = shop.grid,
+	}, { corner(8) })
+	if selected or equipped then
+		new("UIStroke", { Color = equipped and GREEN or BLUE, Thickness = 2, Parent = card })
+	end
+	card.MouseButton1Click:Connect(function()
+		shop.selected[cat] = item.Id
+		UI.RefreshShop()
+	end)
+
+	-- top visual
+	local top = new("Frame", {
+		Size = UDim2.new(1, -16, 0, 56), Position = UDim2.fromOffset(8, 8),
+		BackgroundColor3 = BG, Parent = card,
+	}, { corner(6) })
+	if cat == "Colors" then
+		top.BackgroundColor3 = item.Color
+		if item.Rainbow then
+			top.BackgroundColor3 = Color3.new(1, 1, 1)
+			new("UIGradient", {
+				Color = ColorSequence.new({
+					ColorSequenceKeypoint.new(0, Color3.fromHSV(0, 0.75, 1)),
+					ColorSequenceKeypoint.new(0.25, Color3.fromHSV(0.25, 0.75, 1)),
+					ColorSequenceKeypoint.new(0.5, Color3.fromHSV(0.5, 0.75, 1)),
+					ColorSequenceKeypoint.new(0.75, Color3.fromHSV(0.75, 0.75, 1)),
+					ColorSequenceKeypoint.new(1, Color3.fromHSV(1, 0.75, 1)),
+				}),
+				Parent = top,
+			})
+		end
+	elseif cat == "Materials" then
+		-- little 3D swatch of the material in your current color
+		local vp = new("ViewportFrame", {
+			Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
+			Ambient = Color3.fromRGB(160, 160, 160), LightDirection = Vector3.new(-1, -1, -1), Parent = top,
+		})
+		local colorItem = Items.GetOr("Colors", profile.Equipped.Colors)
+		local p = new("Part", {
+			Size = Vector3.new(6, 2, 2), Anchored = true, Material = item.Material,
+			Color = colorItem.Color, Transparency = item.Transparency or 0,
+			CFrame = CFrame.Angles(0.3, 0.5, 0), Parent = vp,
+		})
+		local cam = new("Camera", { FieldOfView = 30, Parent = vp })
+		cam.CFrame = CFrame.lookAt(Vector3.new(0, 0, 9), p.Position)
+		vp.CurrentCamera = cam
+	else
+		local stats = label({
+			Size = UDim2.fromScale(1, 1), Text = statsText(cat, item), TextSize = 11,
+			TextColor3 = MUTED, TextWrapped = true, Font = Enum.Font.Gotham,
+			TextXAlignment = Enum.TextXAlignment.Center, Parent = top,
+		})
+		pad(4).Parent = stats
+	end
+
+	label({
+		Size = UDim2.new(1, -16, 0, 20), Position = UDim2.fromOffset(8, 70),
+		Text = item.Name, TextSize = 16, TextTruncate = Enum.TextTruncate.AtEnd, Parent = card,
+	})
+	if item.Desc then
+		label({
+			Size = UDim2.new(1, -16, 0, 44), Position = UDim2.fromOffset(8, 90),
+			Text = item.Desc, TextSize = 11, TextColor3 = MUTED, Font = Enum.Font.Gotham,
+			TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, Parent = card,
+		})
+	end
+
+	local btn
+	if equipped then
+		btn = button({ Text = "EQUIPPED", BackgroundColor3 = Color3.fromRGB(60, 120, 75), AutoButtonColor = false })
+	elseif owned then
+		btn = button({ Text = "EQUIP", BackgroundColor3 = BLUE })
+		btn.MouseButton1Click:Connect(function() doShop("Equip", cat, item.Id) end)
+	else
+		local afford = profile.Coins >= item.Price
+		btn = button({
+			Text = "🪙 " .. item.Price, BackgroundColor3 = afford and Color3.fromRGB(200, 150, 30) or Color3.fromRGB(80, 70, 50),
+			TextColor3 = afford and Color3.new(1, 1, 1) or MUTED,
+		})
+		btn.MouseButton1Click:Connect(function() doShop("Buy", cat, item.Id) end)
+	end
+	btn.Size = UDim2.new(1, -16, 0, 30)
+	btn.Position = UDim2.new(0, 8, 1, -38)
+	btn.Parent = card
+end
+
+local function makeRobuxCard(title: string, desc: string, buttonText: string, order: number, onClick: () -> ())
+	local card = new("Frame", { BackgroundColor3 = CARD, LayoutOrder = order, Parent = shop.grid }, { corner(8) })
+	label({
+		Size = UDim2.new(1, -16, 0, 56), Position = UDim2.fromOffset(8, 8), Text = "💎",
+		TextSize = 40, TextXAlignment = Enum.TextXAlignment.Center, Parent = card,
+	})
+	label({ Size = UDim2.new(1, -16, 0, 20), Position = UDim2.fromOffset(8, 70), Text = title, Parent = card })
+	label({
+		Size = UDim2.new(1, -16, 0, 44), Position = UDim2.fromOffset(8, 90), Text = desc, TextSize = 12,
+		TextColor3 = MUTED, Font = Enum.Font.Gotham, TextWrapped = true,
+		TextYAlignment = Enum.TextYAlignment.Top, Parent = card,
+	})
+	local b = button({
+		Text = buttonText, BackgroundColor3 = GREEN, Size = UDim2.new(1, -16, 0, 30),
+		Position = UDim2.new(0, 8, 1, -38), Parent = card,
+	})
+	b.MouseButton1Click:Connect(onClick)
+end
+
+function UI.RefreshShop()
+	if not (shop.frame and shop.grid and profile) then return end
+	if shop.coins then shop.coins.Text = "🪙 " .. profile.Coins end
+	for name, b in shop.tabButtons do
+		b.BackgroundColor3 = (name == shop.tab) and BLUE or CARD
+	end
+	for _, c in shop.grid:GetChildren() do
+		if not c:IsA("UIGridLayout") then c:Destroy() end
+	end
+
+	if shop.tab == "Robux" then
+		local any = false
+		if Config.VipGamepassId ~= 0 then
+			any = true
+			local owned = player:GetAttribute("VIP")
+			makeRobuxCard("VIP Pass", ("Earn x%d coins from every kill, win and round. Forever."):format(Config.VipCoinMultiplier),
+				owned and "OWNED" or "BUY", 0, function()
+					if not owned then MarketplaceService:PromptGamePassPurchase(player, Config.VipGamepassId) end
+				end)
+		end
+		for i, pack in Config.CoinPacks do
+			if pack.ProductId ~= 0 then
+				any = true
+				makeRobuxCard(pack.Name, ("+%d coins to spend on tanks, guns and skins."):format(pack.Coins), "BUY", i, function()
+					MarketplaceService:PromptProductPurchase(player, pack.ProductId)
+				end)
+			end
+		end
+		if not any then
+			label({
+				Size = UDim2.new(1, 0, 0, 60), Text = "Robux items aren't set up yet.\n(Game owner: add product IDs in Shared > Config)",
+				TextColor3 = MUTED, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Center, Parent = shop.grid,
+			})
+		end
+	else
+		for _, item in Items[shop.tab] do
+			makeCard(shop.tab, item)
+		end
+	end
+	refreshPreview()
+end
+
+local function buildShop()
+	local frame = new("Frame", {
+		Name = "Shop", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.53),
+		Size = UDim2.fromOffset(940, 580), BackgroundColor3 = PANEL, Visible = false, Parent = gui,
+	}, { corner(12) })
+	local scale = new("UIScale", { Parent = frame })
+	local function rescale()
+		local vp = workspace.CurrentCamera.ViewportSize
+		scale.Scale = math.min(1, (vp.X - 20) / 940, (vp.Y - 80) / 580)
+	end
+	rescale()
+	workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(rescale)
+
+	label({ Size = UDim2.fromOffset(200, 40), Position = UDim2.fromOffset(20, 10), Text = "SHOP", TextSize = 28, Parent = frame })
+	shop.coins = label({
+		Size = UDim2.fromOffset(220, 40), Position = UDim2.new(1, -290, 0, 10), Text = "🪙 0",
+		TextSize = 24, TextColor3 = GOLD, TextXAlignment = Enum.TextXAlignment.Right, Parent = frame,
+	})
+	local close = button({
+		Text = "X", Size = UDim2.fromOffset(40, 40), Position = UDim2.new(1, -54, 0, 10),
+		BackgroundColor3 = RED, TextSize = 20, Parent = frame,
+	})
+	close.MouseButton1Click:Connect(function() UI.ToggleShop(false) end)
+
+	-- tabs
+	local tabs = new("Frame", {
+		Size = UDim2.new(1, -40, 0, 36), Position = UDim2.fromOffset(20, 58), BackgroundTransparency = 1, Parent = frame,
+	}, { new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8) }) })
+	for i, name in TABS do
+		local b = button({
+			Text = name == "Robux" and "💎 Robux" or name, Size = UDim2.fromOffset(110, 36),
+			BackgroundColor3 = CARD, LayoutOrder = i, Parent = tabs,
+		})
+		b.MouseButton1Click:Connect(function()
+			shop.tab = name
+			UI.RefreshShop()
+		end)
+		shop.tabButtons[name] = b
+	end
+
+	-- item grid
+	shop.grid = new("ScrollingFrame", {
+		Size = UDim2.new(0, 560, 1, -120), Position = UDim2.fromOffset(20, 104),
+		BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 6,
+		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, Parent = frame,
+	}, {
+		new("UIGridLayout", {
+			CellSize = UDim2.fromOffset(172, 182), CellPadding = UDim2.fromOffset(10, 10),
+			SortOrder = Enum.SortOrder.LayoutOrder,
+		}),
+	})
+
+	-- preview panel
+	local side = new("Frame", {
+		Size = UDim2.new(0, 330, 1, -120), Position = UDim2.new(1, -350, 0, 104),
+		BackgroundColor3 = BG, Parent = frame,
+	}, { corner(10) })
+	local vp = new("ViewportFrame", {
+		Size = UDim2.new(1, 0, 0, 220), BackgroundTransparency = 1,
+		Ambient = Color3.fromRGB(140, 140, 150), LightColor = Color3.new(1, 1, 1),
+		LightDirection = Vector3.new(-1, -2, -1), Parent = side,
+	})
+	local cam = new("Camera", { FieldOfView = 40, Parent = vp })
+	cam.CFrame = CFrame.lookAt(Vector3.new(0, 7, 10), Vector3.new(0, 0.5, 0))
+	vp.CurrentCamera = cam
+	shop.viewport = vp
+
+	shop.infoTitle = label({
+		Size = UDim2.new(1, -24, 0, 24), Position = UDim2.fromOffset(12, 222), Text = "", TextSize = 18, Parent = side,
+	})
+	shop.infoText = label({
+		Size = UDim2.new(1, -24, 1, -256), Position = UDim2.fromOffset(12, 250), Text = "",
+		TextSize = 13, Font = Enum.Font.Gotham, TextColor3 = MUTED, TextWrapped = true,
+		TextYAlignment = Enum.TextYAlignment.Top, Parent = side,
+	})
+
+	shop.frame = frame
+end
+
+function UI.ToggleShop(open: boolean?)
+	if not shop.frame then return end
+	if open == nil then open = not shop.frame.Visible end
+	shop.frame.Visible = open
+	if open then
+		table.clear(shop.selected)
+		UI.RefreshShop()
+	end
+end
+
+-- HUD --------------------------------------------------------
+local function buildHud()
+	gui = new("ScreenGui", {
+		Name = "TankUI", ResetOnSpawn = false, IgnoreGuiInset = true,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling, Parent = player:WaitForChild("PlayerGui"),
+	})
+
+	-- top bar
+	local bar = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 64), BackgroundColor3 = BG, BackgroundTransparency = 0.15, Parent = gui,
+	})
+	coinsLabel = label({
+		Size = UDim2.fromOffset(260, 40), Position = UDim2.fromOffset(70, 20), Text = "🪙 ...",
+		TextSize = 22, TextColor3 = GOLD, Parent = bar,
+	})
+	statusLabel = label({
+		Size = UDim2.new(0.5, 0, 0, 26), Position = UDim2.new(0.25, 0, 0, 12), Text = "",
+		TextSize = 22, TextXAlignment = Enum.TextXAlignment.Center, Parent = bar,
+	})
+	timerLabel = label({
+		Size = UDim2.new(0.5, 0, 0, 18), Position = UDim2.new(0.25, 0, 0, 40), Text = "",
+		TextSize = 14, TextColor3 = MUTED, TextXAlignment = Enum.TextXAlignment.Center, Parent = bar,
+	})
+	local shopBtn = button({
+		Text = "🛒 SHOP (B)", Size = UDim2.fromOffset(150, 40), Position = UDim2.new(1, -170, 0, 16),
+		BackgroundColor3 = Color3.fromRGB(200, 150, 30), TextSize = 18, Parent = bar,
+	})
+	shopBtn.MouseButton1Click:Connect(function() UI.ToggleShop() end)
+
+	banner = label({
+		Size = UDim2.new(1, 0, 0, 80), Position = UDim2.new(0, 0, 0.42, 0), Text = "", TextSize = 56,
+		Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Center, Visible = false, Parent = gui,
+	})
+
+	toastHolder = new("Frame", {
+		Size = UDim2.fromOffset(460, 200), Position = UDim2.new(0.5, -230, 0, 74),
+		BackgroundTransparency = 1, Parent = gui,
+	}, { new("UIListLayout", { Padding = UDim.new(0, 6), HorizontalAlignment = Enum.HorizontalAlignment.Center }) })
+
+	feedHolder = new("Frame", {
+		Size = UDim2.fromOffset(360, 160), Position = UDim2.new(1, -376, 0, 74),
+		BackgroundTransparency = 1, Parent = gui,
+	}, { new("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }) })
+
+	-- bottom-left tank HUD
+	hud = new("Frame", {
+		Size = UDim2.fromOffset(300, 92), Position = UDim2.new(0, 16, 1, -108),
+		BackgroundColor3 = BG, BackgroundTransparency = 0.15, Visible = false, Parent = gui,
+	}, { corner(10) })
+	loadoutText = label({ Size = UDim2.new(1, -24, 0, 22), Position = UDim2.fromOffset(12, 8), Text = "", Parent = hud })
+	local hpBack = new("Frame", {
+		Size = UDim2.new(1, -24, 0, 18), Position = UDim2.fromOffset(12, 36),
+		BackgroundColor3 = Color3.fromRGB(50, 50, 60), Parent = hud,
+	}, { corner(9) })
+	hpFill = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = GREEN, Parent = hpBack }, { corner(9) })
+	hpText = label({
+		Size = UDim2.fromScale(1, 1), Text = "", TextSize = 13, ZIndex = 2,
+		TextXAlignment = Enum.TextXAlignment.Center, TextStrokeTransparency = 0.5, Parent = hpBack,
+	})
+	ammoHolder = new("Frame", {
+		Size = UDim2.new(1, -24, 0, 14), Position = UDim2.fromOffset(12, 64), BackgroundTransparency = 1, Parent = hud,
+	}, { new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 3) }) })
+
+	hintLabel = label({
+		Size = UDim2.new(1, 0, 0, 24), Position = UDim2.new(0, 0, 1, -30), TextSize = 14, TextColor3 = MUTED,
+		TextXAlignment = Enum.TextXAlignment.Center, TextStrokeTransparency = 0.6,
+		Text = "WASD / Arrows: drive   ·   Space / Click: fire (hold for auto)   ·   B: shop",
+		Parent = gui,
+	})
+	if UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled then
+		hintLabel.Text = "Joystick: drive   ·   FIRE button: shoot"
+	end
+end
+
+local lastPhase = nil
+local lastAmmoKey = ""
+
+local function update()
+	-- status + timer
+	local phase = ReplicatedStorage:GetAttribute("Phase")
+	local status = ReplicatedStorage:GetAttribute("Status") or ""
+	local endsAt = ReplicatedStorage:GetAttribute("EndsAt") or 0
+	statusLabel.Text = status
+	local remaining = endsAt - workspace:GetServerTimeNow()
+	if endsAt > 0 and remaining > 0 then
+		timerLabel.Text = ("%d:%02d"):format(remaining // 60, math.floor(remaining % 60))
+	else
+		timerLabel.Text = ""
+	end
+	if phase ~= lastPhase then
+		if phase == "Round" then
+			showBanner("FIGHT!", GOLD)
+		elseif phase == "PostRound" then
+			showBanner(status, TEXT)
+		end
+		lastPhase = phase
+	end
+
+	-- own tank HUD
+	local char = player.Character
+	if char and char:GetAttribute("MaxHP") then
+		hud.Visible = true
+		local hp, max = char:GetAttribute("HP") or 0, char:GetAttribute("MaxHP")
+		local frac = math.clamp(hp / max, 0, 1)
+		hpFill.Size = UDim2.fromScale(frac, 1)
+		hpFill.BackgroundColor3 = Color3.fromHSV(0.33 * frac, 0.75, 0.9)
+		hpText.Text = ("%d / %d HP"):format(hp, max)
+		local tank = Items.GetOr("Tanks", char:GetAttribute("TankId"))
+		local gun = Items.GetOr("Guns", char:GetAttribute("GunId"))
+		loadoutText.Text = tank.Name .. "  ·  " .. gun.Name .. (char:GetAttribute("Cloaked") and "  ·  CLOAKED" or "")
+		local ammo = char:GetAttribute("Ammo") or 0
+		local key = ammo .. "/" .. gun.MaxBullets
+		if key ~= lastAmmoKey then
+			lastAmmoKey = key
+			for _, c in ammoHolder:GetChildren() do
+				if c:IsA("Frame") then c:Destroy() end
+			end
+			local w = math.clamp(math.floor(270 / gun.MaxBullets) - 3, 4, 14)
+			for i = 1, gun.MaxBullets do
+				new("Frame", {
+					Size = UDim2.fromOffset(w, 12), LayoutOrder = i, BorderSizePixel = 0,
+					BackgroundColor3 = i <= ammo and GOLD or Color3.fromRGB(70, 70, 80), Parent = ammoHolder,
+				}, { corner(3) })
+			end
+		end
+	else
+		hud.Visible = false
+	end
+	hintLabel.Visible = phase ~= "Round" or not hud.Visible
+
+	-- shop preview spin + rainbow
+	if shop.frame and shop.frame.Visible and shop.previewModel then
+		shop.previewModel:PivotTo(CFrame.Angles(0, os.clock() * 0.8, 0))
+		local l = previewLoadout()
+		local c = Items.GetOr("Colors", l.Colors)
+		if c.Rainbow then
+			TankBuilder.paint(shop.previewModel, c.Id, l.Materials, Items.RainbowColor())
+		end
+	end
+end
+
+local function onProfile(p)
+	profile = p
+	local vip = player:GetAttribute("VIP") and "   VIP" or ""
+	coinsLabel.Text = "🪙 " .. p.Coins .. vip
+	if shop.frame and shop.frame.Visible then UI.RefreshShop() end
+end
+
+function UI.Init(remoteFolder: Folder)
+	remotes = remoteFolder
+	buildHud()
+	buildShop()
+
+	remotes.ProfileUpdated.OnClientEvent:Connect(onProfile)
+	remotes.Notify.OnClientEvent:Connect(function(text) toast(text, GOLD) end)
+	remotes.KillFeed.OnClientEvent:Connect(killFeed)
+	player:GetAttributeChangedSignal("VIP"):Connect(function()
+		if profile then onProfile(profile) end
+	end)
+
+	UserInputService.InputBegan:Connect(function(input, processed)
+		if processed then return end
+		if input.KeyCode == Enum.KeyCode.B or input.KeyCode == Enum.KeyCode.ButtonY then
+			UI.ToggleShop()
+		end
+	end)
+
+	RunService.RenderStepped:Connect(update)
+
+	task.spawn(function()
+		local p = remotes.GetProfile:InvokeServer()
+		if p and not profile then onProfile(p) end
+	end)
+end
+
+return UI
+]]></string>
+          </Properties>
+        </Item>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="Workspace" referent="25">
+    <Properties>
+      <string name="Name">Workspace</string>
+      <bool name="NeedsPivotMigration">false</bool>
+    </Properties>
+  </Item>
+</roblox>

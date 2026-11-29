@@ -1,0 +1,40 @@
+{
+  "name": "TankBounce",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "$className": "ReplicatedStorage",
+      "Shared": { "$path": "src/shared" }
+    },
+    "ServerScriptService": {
+      "$className": "ServerScriptService",
+      "Server": { "$path": "src/server" }
+    },
+    "StarterPlayer": {
+      "$className": "StarterPlayer",
+      "StarterPlayerScripts": {
+        "$className": "StarterPlayerScripts",
+        "Client": { "$path": "src/client" }
+      }
+    },
+    "Players": {
+      "$className": "Players",
+      "$properties": { "CharacterAutoLoads": false }
+    },
+    "Lighting": {
+      "$className": "Lighting",
+      "$properties": {
+        "ClockTime": 14,
+        "Brightness": 2,
+        "GlobalShadows": true,
+        "Ambient": [0.35, 0.35, 0.4],
+        "OutdoorAmbient": [0.5, 0.5, 0.55]
+      }
+    },
+    "Workspace": {
+      "$className": "Workspace"
+    },
+    "SoundService": { "$className": "SoundService" },
+    "StarterGui": { "$className": "StarterGui" }
+  }
+}

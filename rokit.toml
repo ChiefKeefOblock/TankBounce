@@ -1,0 +1,4 @@
+# Tool versions for this project (works with Aftman or Rokit).
+# Run `aftman install` (or `rokit install`) to get the right Rojo version.
+[tools]
+rojo = "rojo-rbx/rojo@7.4.4"

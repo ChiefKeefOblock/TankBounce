@@ -1,0 +1,14 @@
+# Roblox Studio autosaves / lock files
+*.rbxl.lock
+*.rbxlx.lock
+*.rbxl-*
+*.rbxlx-*
+
+# Rojo sourcemap (generated)
+sourcemap.json
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+*.zip
